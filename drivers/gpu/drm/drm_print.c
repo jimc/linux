@@ -55,9 +55,6 @@ MODULE_PARM_DESC(debug, "Enable debug output, where each bit enables a debug cat
 "\t\tBit 8 (0x100) will enable DP messages (displayport code)\n"
 "\t\tBit 9 (0x200) will enable DRMRES messages (managed resources code)");
 
-#if !defined(CONFIG_DRM_USE_DYNAMIC_DEBUG)
-module_param_named(debug, __drm_debug, uint, 0600);
-#else
 /* classnames must match value-symbols of enum drm_debug_category */
 DRM_CLASSMAP_DEFINE(drm_debug_classes, DD_CLASS_TYPE_DISJOINT_BITS,
 		    DRM_UT_CORE,
@@ -72,13 +69,7 @@ DRM_CLASSMAP_DEFINE(drm_debug_classes, DD_CLASS_TYPE_DISJOINT_BITS,
 		    "DRM_UT_DP",
 		    "DRM_UT_DRMRES");
 
-static struct ddebug_class_param drm_debug_bitmap = {
-	.bits = &__drm_debug,
-	.flags = "p",
-	.map = &drm_debug_classes,
-};
-module_param_cb(debug, &param_ops_dyndbg_classes, &drm_debug_bitmap, 0600);
-#endif
+DRM_CLASSMAP_PARAM_REF(debug, __drm_debug, drm_debug_classes, p);
 
 void __drm_puts_coredump(struct drm_printer *p, const char *str)
 {
