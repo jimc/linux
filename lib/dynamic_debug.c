@@ -18,6 +18,7 @@
 #include <linux/moduleparam.h>
 #include <linux/kallsyms.h>
 #include <linux/types.h>
+#include <linux/maple_tree.h>
 #include <linux/mutex.h>
 #include <linux/percpu.h>
 #include <linux/proc_fs.h>
@@ -101,6 +102,26 @@ module_param(verbose, int, 0644);
 MODULE_PARM_DESC(verbose, " dynamic_debug/control processing "
 		 "( 0 = off (default), 1 = module add/rm, 2 = >control summary, 3 = parsing, 4 = per-site changes)");
 
+/*
+ * during (mod)_init, fill these from __dyndbg_sites data.  They
+ * deduplicate the column values, and remember their (nested,
+ * non-overlapping) ranges intrinsically.  At runtime, they provide
+ * values for use in `cat control` & `echo $cmd >control`
+ */
+static DEFINE_MTREE(dd_site_map);
+
+#define DD_KEY_TAG_SHIFT	60
+#define DD_KEY_TAG_MASK		(0xFULL << DD_KEY_TAG_SHIFT)
+#define DD_TAG_MOD		(1ULL << DD_KEY_TAG_SHIFT)
+#define DD_TAG_FILE		(2ULL << DD_KEY_TAG_SHIFT)
+#define DD_TAG_FUNC		(3ULL << DD_KEY_TAG_SHIFT)
+#define DD_KEY_ADDR_MASK	(~DD_KEY_TAG_MASK)
+
+static inline unsigned long ddebug_site_tag_key(unsigned long addr, unsigned long tag)
+{
+	return tag | (addr & DD_KEY_ADDR_MASK);
+}
+
 /* Return the path relative to source root */
 static inline const char *trim_prefix(const char *path)
 {
@@ -152,6 +173,7 @@ do {								\
 #define v2pr_info(fmt, ...)	vnpr_info(2, fmt, ##__VA_ARGS__)
 #define v3pr_info(fmt, ...)	vnpr_info(3, fmt, ##__VA_ARGS__)
 #define v4pr_info(fmt, ...)	vnpr_info(4, fmt, ##__VA_ARGS__)
+#define v5pr_info(fmt, ...)	vnpr_info(5, fmt, ##__VA_ARGS__)
 
 static void v3pr_info_dq(const struct ddebug_query *query, const char *msg)
 {
@@ -264,15 +286,46 @@ static inline bool ddebug_class_has_param(const struct ddebug_class_map *map)
 /* re-framed as a policy choice */
 #define ddebug_class_wants_protection(map) (ddebug_class_has_param(map))
 
-#define desc_modname(d)  ((d)->site->_modname)
-#define desc_filename(d) ((d)->site->_filename)
-#define desc_function(d) ((d)->site->_function)
+#define DEFINE_DYNDBG_SITE_ACCESSOR(column, tag)		\
+static const char *desc_##column(struct _ddebug const *dp)	\
+{								\
+	unsigned long key = ddebug_site_tag_key((unsigned long)dp, tag); \
+	void *ret;						\
+								\
+	rcu_read_lock();					\
+	ret = mtree_load(&dd_site_map, key);			\
+	rcu_read_unlock();					\
+	return (const char *)ret ?: "unknown";			\
+}
+
+DEFINE_DYNDBG_SITE_ACCESSOR(function, DD_TAG_FUNC)
+DEFINE_DYNDBG_SITE_ACCESSOR(filename, DD_TAG_FILE)
+DEFINE_DYNDBG_SITE_ACCESSOR(modname, DD_TAG_MOD)
+
+static void ddebug_resolve_site(struct maple_tree *mt, const struct _ddebug *dp,
+				const char **mod, const char **file, const char **func)
+{
+	unsigned long addr = (unsigned long)dp;
+
+	if (mod)
+		*mod = mtree_load(mt, ddebug_site_tag_key(addr, DD_TAG_MOD)) ?: "unknown";
+	if (file)
+		*file = mtree_load(mt, ddebug_site_tag_key(addr, DD_TAG_FILE)) ?: "unknown";
+	if (func)
+		*func = mtree_load(mt, ddebug_site_tag_key(addr, DD_TAG_FUNC)) ?: "unknown";
+}
 static bool ddebug_match_desc(const struct ddebug_query *query,
 			      struct _ddebug *dp,
 			      struct _ddebug_info *di,
 			      int selected_class)
 {
 	struct ddebug_class_map *site_map;
+	const char *dp_filename = NULL, *dp_function = NULL;
+
+	/* get site vals needed to match this query */
+	ddebug_resolve_site(&dd_site_map, dp, NULL,
+			    query->filename ? &dp_filename : NULL,
+			    query->function ? &dp_function : NULL);
 
 	if (!dp->format) {
 		pr_err_ratelimited("ddebug: NULL format string at %s:%s:%u\n",
@@ -284,16 +337,16 @@ static bool ddebug_match_desc(const struct ddebug_query *query,
 
 	/* match against the source filename */
 	if (query->filename &&
-	    !match_wildcard(query->filename, desc_filename(dp)) &&
+	    !match_wildcard(query->filename, dp_filename) &&
 	    !match_wildcard(query->filename,
-			    kbasename(desc_filename(dp))) &&
+			    kbasename(dp_filename)) &&
 	    !match_wildcard(query->filename,
-			    trim_prefix(desc_filename(dp))))
+			    trim_prefix(dp_filename)))
 		return false;
 
 	/* match against the function */
 	if (query->function &&
-	    !match_wildcard(query->function, desc_function(dp)))
+	    !match_wildcard(query->function, dp_function))
 		return false;
 
 	/* match against the format */
@@ -1319,6 +1372,8 @@ static int ddebug_proc_show(struct seq_file *m, void *p)
 	struct flagsbuf flags;
 	char const *class;
 
+	const char *filename = NULL, *function = NULL;
+
 	if (p == SEQ_START_TOKEN) {
 		seq_puts(m,
 			 "# filename:lineno [module]function flags format\n");
@@ -1332,9 +1387,11 @@ static int ddebug_proc_show(struct seq_file *m, void *p)
 		return 0;
 	}
 
+	ddebug_resolve_site(&dd_site_map, dp, NULL, &filename, &function);
+
 	seq_printf(m, "%s:%u [%s]%s =%s \"",
-		   trim_prefix(desc_filename(dp)), dp->lineno,
-		   iter->table->info.mod_name, desc_function(dp),
+		   trim_prefix(filename), dp->lineno,
+		   iter->table->info.mod_name, function,
 		   ddebug_describe_flags(dp->flags, &flags));
 	seq_escape_str(m, dp->format, ESCAPE_SPACE, "\t\r\n\"");
 	seq_putc(m, '"');
@@ -1665,6 +1722,116 @@ static void ddebug_validate_descs(struct _ddebug_info *di)
 	}
 }
 
+static void ddebug_store_tagged_range(struct maple_tree *mt, const struct _ddebug *start,
+				      const struct _ddebug *next, const char *kind,
+				      const char *name, unsigned long tag)
+{
+	unsigned long first = ddebug_site_tag_key((unsigned long)start, tag);
+	unsigned long last = ddebug_site_tag_key((unsigned long)(next - 1), tag);
+	int rc, reps = next - start;
+
+	v3pr_info("%3d debugs in %s: %s\n", reps, kind, name);
+	rc = mtree_store_range(mt, first, last, (void *)name, GFP_KERNEL);
+	if (rc)
+		pr_err("%s:%s range store failed: %d\n", kind, name, rc);
+}
+
+
+/* these are unusable after __init, when __dyndbg_sites is released */
+#define dref_modname(s)  ((s)->_modname)
+#define dref_filename(s) ((s)->_filename)
+#define dref_function(s) ((s)->_function)
+
+#define DYNDBG_SITE_GETTER(name)					\
+static inline const char *ddebug_get_##name(const struct _ddebug_site *s) \
+{									\
+	return dref_##name(s);						\
+}
+DYNDBG_SITE_GETTER(function)
+DYNDBG_SITE_GETTER(filename)
+DYNDBG_SITE_GETTER(modname)
+
+static void ddebug_log_compression_stats(int ct_sites, int mods,
+					 int files, int funcs)
+{
+	int ct_ranges = mods + files + funcs;
+	int before = ct_sites * sizeof(struct _ddebug_site);
+
+	int estimated_nodes = (ct_ranges + MAPLE_NODE_SLOTS - 1) /
+		MAPLE_NODE_SLOTS;
+	int overhead = estimated_nodes * sizeof(struct maple_node);
+	int net_savings = before - overhead;
+
+	v2pr_info("condensed %d sites into %d mods, %d files, %d funcs\n",
+		  ct_sites, mods, files, funcs);
+	vpr_info("memory: site data %d KiB, tree size ~%d KiB, saved ~%d KiB\n",
+		 before >> 10, overhead >> 10, net_savings >> 10);
+}
+
+static int ddebug_grow_tree(struct _ddebug_info *di,
+			    struct maple_tree *mt,
+			    const char *kind,
+			    const char *(*key_fn)(const struct _ddebug_site *),
+			    unsigned long tag)
+{
+	int count = 0;
+	struct _ddebug *p = di->descs.start,
+		*end = di->descs.start + di->descs.len;
+	struct _ddebug *range_start = di->descs.start;
+	const struct _ddebug_site *site_p, *site_range_start;
+
+	if (!di->descs.len)
+		return 0;
+
+	for (; p < end; ++p) {
+
+		site_p = &di->sites.start[p - di->descs.start];
+		site_range_start = &di->sites.start[range_start -
+						    di->descs.start];
+		/*
+		 * address != should be enough to find new ranges, but
+		 * for modules, the modname can be the same, even when
+		 * addys differ, and we want consolidated ranges.
+		 */
+		if (key_fn(site_range_start) != key_fn(site_p) &&
+		    !!strcmp(key_fn(site_range_start), key_fn(site_p))) {
+
+			ddebug_store_tagged_range(mt, range_start, p, kind,
+						  key_fn(site_range_start), tag);
+			count++;
+			range_start = p;
+		}
+	}
+	site_range_start = &di->sites.start[range_start -
+					    di->descs.start];
+	ddebug_store_tagged_range(mt, range_start, p, kind,
+				  key_fn(site_range_start), tag);
+	count++;
+
+	return count;
+}
+
+static void ddebug_condense_sites(struct _ddebug_info *di)
+{
+	int funcs = 0, files = 0, mods = 0;
+
+	if (!di->sites.len)
+		return;
+
+	if (WARN_ON(di->descs.len != di->sites.len))
+		return;
+
+	funcs = ddebug_grow_tree(di, &dd_site_map,
+				 "func", ddebug_get_function, DD_TAG_FUNC);
+	files = ddebug_grow_tree(di, &dd_site_map,
+				 "file", ddebug_get_filename, DD_TAG_FILE);
+	mods = ddebug_grow_tree(di, &dd_site_map,
+				"mod", ddebug_get_modname, DD_TAG_MOD);
+
+	ddebug_log_compression_stats(di->descs.len, mods, files, funcs);
+	di->sites.len = 0;
+}
+
 /*
  * Allocate a new ddebug_table for the given module
  * and add it to the global list.
@@ -1702,6 +1869,7 @@ static int ddebug_add_module(struct _ddebug_info *di)
 	 * the module's presence.
 	 */
 	dt->info = *di;
+	ddebug_condense_sites(&dt->info);
 	dd_set_module_subrange(i, cm, &dt->info, maps);
 	dd_set_module_subrange(i, cli, &dt->info, users);
 
@@ -1790,6 +1958,30 @@ static void ddebug_table_free(struct ddebug_table *dt)
 }
 
 /*
+ * clear the 3 maple trees containing __dyndbg_sites info of their
+ * contents for a module being rmmod'd.
+ */
+static void ddebug_module_sites_clear(const struct _ddebug_info *di)
+{
+	unsigned long start = (unsigned long) di->descs.start;
+	unsigned long end = (unsigned long) &di->descs.start[di->descs.len - 1];
+	unsigned long tags[] = { DD_TAG_MOD, DD_TAG_FILE, DD_TAG_FUNC };
+	MA_STATE(mas, &dd_site_map, 0, 0);
+	int i;
+
+	v2pr_info("clearing %3d debugs of removed module %s\n",
+		  di->descs.len, di->mod_name);
+
+	mas_lock(&mas);
+	for (i = 0; i < ARRAY_SIZE(tags); i++) {
+		mas_set_range(&mas, ddebug_site_tag_key(start, tags[i]),
+				    ddebug_site_tag_key(end, tags[i]));
+		mas_erase(&mas);
+	}
+	mas_unlock(&mas);
+}
+
+/*
  * Called in response to a module being unloaded.  Removes
  * any ddebug_table's which point at the module.
  */
@@ -1800,7 +1992,12 @@ static int ddebug_remove_module(const char *mod_name)
 
 	mutex_lock(&ddebug_lock);
 	list_for_each_entry_safe(dt, nextdt, &ddebug_tables, link) {
+		/*
+		 * NB: with multiple "main" builtins, strcmp would be
+		 * incorrect.  Linker gives us this one.
+		 */
 		if (dt->info.mod_name == mod_name) {
+			ddebug_module_sites_clear(&dt->info);
 			ddebug_table_free(dt);
 			ret = 0;
 			break;
@@ -1867,9 +2064,7 @@ static int __init dynamic_debug_init_control(void)
 
 static int __init dynamic_debug_init(void)
 {
-	struct _ddebug *iter, *iter_mod_start;
-	int ret, i, mod_sites, mod_ct;
-	const char *modname;
+	int i = 0, ret = 0, mod_ct = 0;
 	char *cmdline;
 
 	struct _ddebug_info di = {
@@ -1900,36 +2095,52 @@ static int __init dynamic_debug_init(void)
 		ddebug_init_success = 1;
 		return 0;
 	}
+	/*
+	 * Walk the builtin sites and add each module's subrange.
+	 */
+	if (di.sites.len) {
+		unsigned int count = di.sites.len;
+		struct _ddebug *range_start = di.descs.start;
+		const char *cur_mod = di.sites.start[0]._modname;
 
-	iter = iter_mod_start = __start___dyndbg_descs;
-	modname = desc_modname(iter);
-	i = mod_sites = mod_ct = 0;
+		ddebug_condense_sites(&di);
 
-	for (; iter < __stop___dyndbg_descs; iter++, i++, mod_sites++) {
-		if (strcmp(modname, desc_modname(iter))) {
-			di.descs.len = mod_sites;
-			di.descs.start = iter_mod_start;
-			di.mod_name = modname;
-			ret = ddebug_add_module(&di);
+		for (i = 0; i < count; i++) {
+			const char *p_mod = di.sites.start[i]._modname;
+
+			if (p_mod != cur_mod && strcmp(p_mod, cur_mod) != 0) {
+				struct _ddebug_info mod_di = di;
+
+				mod_di.mod_name = cur_mod;
+				mod_di.descs.start = range_start;
+				mod_di.descs.len = &di.descs.start[i] - range_start;
+				mod_di.sites.len = 0;
+				ret = ddebug_add_module(&mod_di);
+				if (ret)
+					pr_warn("failed to add built-in module %s: %d\n",
+						cur_mod, ret);
+				else
+					mod_ct++;
+				range_start = &di.descs.start[i];
+				cur_mod = p_mod;
+			}
+		}
+		if (range_start < di.descs.start + count) {
+			struct _ddebug_info mod_di = di;
+
+			mod_di.mod_name = cur_mod;
+			mod_di.descs.start = range_start;
+			mod_di.descs.len = (di.descs.start + count) - range_start;
+			mod_di.sites.len = 0;
+			ret = ddebug_add_module(&mod_di);
 			if (ret)
-				pr_warn("failed to add built-in module %s: %d\n", modname, ret);
+				pr_warn("failed to add built-in module %s: %d\n",
+					cur_mod, ret);
 			else
 				mod_ct++;
-
-			iter_mod_start = iter;
-			modname = desc_modname(iter);
-			mod_sites = 0;
 		}
+		i = count;
 	}
-
-	di.descs.len = mod_sites;
-	di.descs.start = iter_mod_start;
-	di.mod_name = modname;
-	ret = ddebug_add_module(&di);
-	if (ret)
-		pr_warn("failed to add built-in module %s: %d\n", modname, ret);
-	else
-		mod_ct++;
 
 	ddebug_init_success = 1;
 	vpr_info("%d prdebugs in %d modules, %d KiB in ddebug tables, %d+%d kiB in __dyndbg:_descs+_sites sections\n",
