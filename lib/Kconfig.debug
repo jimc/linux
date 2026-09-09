@@ -2533,6 +2533,15 @@ config TEST_MAPLE_TREE
 
 	  If unsure, say N.
 
+config TEST_BONSAI_TREE
+	tristate "Test the Bonsai Tree code at runtime or module load"
+	help
+	  Enable this option to test the bonsai tree code functions at boot, or
+	  when the module is loaded. Performs stress, boundary equivalence,
+	  invalidation, and latency benchmarking.
+
+	  If unsure, say N.
+
 config TEST_RHASHTABLE
 	tristate "Perform selftest on resizable hash table"
 	help

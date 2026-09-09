@@ -310,6 +310,73 @@ void *bonsai_lookup(const struct bonsai_tree *bt, unsigned long index)
 }
 EXPORT_SYMBOL_GPL(bonsai_lookup);
 
+int bonsai_invalidate(struct bonsai_tree *bt, unsigned long index)
+{
+	union bonsai_node *curr;
+	u16 curr_idx;
+	int slot;
+
+	if (!bt || !bt->root_idx)
+		return -EINVAL;
+
+	if (WARN_ON_ONCE(bt->is_sealed))
+		return -EPERM;
+
+	if (likely(bt->height == 1)) {
+		curr = (union bonsai_node *)bt->node_slabs[0];
+		if (likely(curr && curr->m.node_type == BONSAI_TYPE_LEAF)) {
+			slot = leaf_find_slot(&curr->l, index);
+
+			if (slot >= curr->l.meta.num_pivots || index > curr->l.pivot[slot])
+				return -ENOENT;
+			if (!curr->l.slot[slot])
+				return -EALREADY;
+
+			curr->l.slot[slot] = NULL;
+			bt->entry_count--;
+			return 0;
+		}
+	}
+
+	curr_idx = bt->root_idx;
+	curr = bonsai_node_at(bt, curr_idx);
+	if (!curr)
+		return -EINVAL;
+
+	while (curr->m.node_type == BONSAI_TYPE_BRANCH_8 ||
+	       curr->m.node_type == BONSAI_TYPE_BRANCH_16) {
+		if (curr->m.node_type == BONSAI_TYPE_BRANCH_8) {
+			slot = branch_8_find_child(&curr->b8, index);
+			curr_idx = curr->b8.child_idx[slot];
+		} else {
+			slot = branch_16_find_child(&curr->b16, index);
+			curr_idx = curr->b16.child_idx[slot];
+		}
+
+		if (!curr_idx)
+			return -EINVAL;
+		curr = bonsai_node_at(bt, curr_idx);
+		if (!curr)
+			return -EINVAL;
+	}
+
+	if (curr->m.node_type == BONSAI_TYPE_LEAF) {
+		slot = leaf_find_slot(&curr->l, index);
+
+		if (slot >= curr->l.meta.num_pivots || index > curr->l.pivot[slot])
+			return -ENOENT;
+		if (!curr->l.slot[slot])
+			return -EALREADY;
+
+		curr->l.slot[slot] = NULL;
+		bt->entry_count--;
+		return 0;
+	}
+
+	return -EINVAL;
+}
+EXPORT_SYMBOL_GPL(bonsai_invalidate);
+
 static int leaf_insert(struct bonsai_leaf *leaf, unsigned long index, void *val)
 {
 	int i, slot = leaf_find_slot(leaf, index);
