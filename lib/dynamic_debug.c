@@ -42,6 +42,7 @@
 #include <linux/netdevice.h>
 #include <linux/zstd.h>
 #include <linux/vmalloc.h>
+#include <linux/crc32.h>
 #include <linux/bonsai_tree.h>
 
 #include <rdma/ib_verbs.h>
@@ -105,6 +106,7 @@ static bool ddebug_class_user_in_range(const int class_id,
 				       const struct ddebug_class_user *user);
 static DEFINE_MUTEX(ddebug_lock);
 static LIST_HEAD(ddebug_tables);
+static unsigned int ddebug_sequence_id = 1;
 static int verbose;
 module_param(verbose, int, 0644);
 MODULE_PARM_DESC(verbose, " dynamic_debug/control processing "
@@ -465,7 +467,7 @@ static int ddebug_change(const struct ddebug_query *query, struct flag_settings 
 	int i;
 	struct ddebug_table *dt;
 	unsigned int newflags;
-	unsigned int nfound = 0;
+	unsigned int nfound = 0, nchanged = 0;
 	struct flagsbuf fbuf, nbuf;
 	int selected_class;
 
@@ -504,6 +506,8 @@ static int ddebug_change(const struct ddebug_query *query, struct flag_settings 
 			if (newflags == dp->flags)
 				continue;
 
+			nchanged++;
+
 			if (prefix_flags(dp->flags) != prefix_flags(newflags)) {
 				ddebug_drop_cached_prefix(dp);
 				if (newflags & _DPRINTK_FLAGS_INCL_LOOKUP)
@@ -526,6 +530,8 @@ static int ddebug_change(const struct ddebug_query *query, struct flag_settings 
 			dp->flags = newflags;
 		}
 	}
+	if (nchanged)
+		ddebug_sequence_id++;
 	mutex_unlock(&ddebug_lock);
 
 	return nfound;
@@ -1474,6 +1480,25 @@ static unsigned long get_ddebug_call_count(void)
 	return total;
 }
 
+static u32 ddebug_calc_checksum(void)
+{
+	struct ddebug_table *dt;
+	u32 crc = ~0U;
+	int i;
+
+	list_for_each_entry(dt, &ddebug_tables, link) {
+		for (i = 0; i < dt->info.descs.len; i++) {
+			struct _ddebug *dp = &dt->info.descs.start[i];
+			u32 val = ((u32)dp->flags << 24) |
+				  ((u32)dp->class_id << 18) |
+				  (u32)dp->lineno;
+
+			crc = crc32_le(crc, (unsigned char *)&val, sizeof(val));
+		}
+	}
+	return ~crc;
+}
+
 /*
  * Seq_ops show method.  Called several times within a read()
  * call from userspace, with ddebug_lock held.  Formats the
@@ -1498,6 +1523,8 @@ static int ddebug_proc_show(struct seq_file *m, void *p)
 		seq_printf(m, "#: cached_prefixes=%u\n", pr_prefixes_count);
 		seq_printf(m, "#: total call-counts: %lu\n",
 			   get_ddebug_call_count());
+		seq_printf(m, "#: sequence_id=%u checksum=0x%08x\n",
+			   ddebug_sequence_id, ddebug_calc_checksum());
 		return 0;
 	}
 
@@ -1560,6 +1587,64 @@ static const struct proc_ops proc_fops = {
 	.proc_lseek = seq_lseek,
 	.proc_release = seq_release_private,
 	.proc_write = ddebug_proc_write
+};
+
+static int ddebug_seqid_show(struct seq_file *m, void *p)
+{
+	seq_printf(m, "%u\n", READ_ONCE(ddebug_sequence_id));
+	return 0;
+}
+
+static int ddebug_seqid_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, ddebug_seqid_show, NULL);
+}
+
+static const struct file_operations ddebug_seqid_fops = {
+	.owner = THIS_MODULE,
+	.open = ddebug_seqid_open,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+static const struct proc_ops proc_seqid_ops = {
+	.proc_open = ddebug_seqid_open,
+	.proc_read = seq_read,
+	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
+};
+
+static int ddebug_chksum_show(struct seq_file *m, void *p)
+{
+	u32 crc;
+
+	mutex_lock(&ddebug_lock);
+	crc = ddebug_calc_checksum();
+	mutex_unlock(&ddebug_lock);
+
+	seq_printf(m, "0x%08x\n", crc);
+	return 0;
+}
+
+static int ddebug_chksum_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, ddebug_chksum_show, NULL);
+}
+
+static const struct file_operations ddebug_chksum_fops = {
+	.owner = THIS_MODULE,
+	.open = ddebug_chksum_open,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+static const struct proc_ops proc_chksum_ops = {
+	.proc_open = ddebug_chksum_open,
+	.proc_read = seq_read,
+	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
 };
 
 #define vpr_cm_info(cm_p, msg_fmt, ...) ({				\
@@ -2129,6 +2214,7 @@ static int ddebug_add_module(struct _ddebug_info *di)
 
 	mutex_lock(&ddebug_lock);
 	list_add_tail(&dt->link, &ddebug_tables);
+	ddebug_sequence_id++;
 	if (dt->info.descs.len &&
 	    !(dt->info.descs.start >= __start___dyndbg_descs &&
 	      dt->info.descs.start < __stop___dyndbg_descs)) {
@@ -2250,6 +2336,7 @@ static int ddebug_remove_module(const char *mod_name)
 
 			ddebug_module_sites_clear(dt);
 			ddebug_table_free(dt);
+			ddebug_sequence_id++;
 			ret = 0;
 			break;
 		}
@@ -2460,17 +2547,24 @@ static int __init dynamic_debug_init_control(void)
 		shrinker_register(shrinker);
 	}
 
-	/* Create the control file in debugfs if it is enabled */
+	/* Create the control files in debugfs if it is enabled */
 	if (debugfs_initialized()) {
 		debugfs_dir = debugfs_create_dir("dynamic_debug", NULL);
 		debugfs_create_file("control", 0644, debugfs_dir, NULL,
 				    &ddebug_proc_fops);
+		debugfs_create_file("control_seqid", 0444, debugfs_dir, NULL,
+				    &ddebug_seqid_fops);
+		debugfs_create_file("control_chksum", 0444, debugfs_dir, NULL,
+				    &ddebug_chksum_fops);
 	}
 
-	/* Also create the control file in procfs */
+	/* Also create the control files in procfs */
 	procfs_dir = proc_mkdir("dynamic_debug", NULL);
-	if (procfs_dir)
+	if (procfs_dir) {
 		proc_create("control", 0644, procfs_dir, &proc_fops);
+		proc_create("control_seqid", 0444, procfs_dir, &proc_seqid_ops);
+		proc_create("control_chksum", 0444, procfs_dir, &proc_chksum_ops);
+	}
 
 	return 0;
 }
@@ -2579,6 +2673,8 @@ static int __init dynamic_debug_init(void)
 	parse_args("dyndbg params", cmdline, NULL,
 		   0, 0, 0, NULL, &ddebug_dyndbg_boot_param_cb);
 	kfree(cmdline);
+
+	ddebug_sequence_id = 1;
 	return 0;
 }
 /* Allow early initialization for boot messages via boot param */
