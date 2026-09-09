@@ -318,6 +318,112 @@ static int test_bonsai_invalidation(void)
 	return 0;
 }
 
+static int test_bonsai_tagged_multilevel(void)
+{
+	struct bonsai_tree *bt;
+	unsigned int i, errs = 0;
+	unsigned int num_mods = 50, num_files = 500, num_funcs = 5000;
+	unsigned int total_descs = 50000;
+	unsigned int descs_per_mod = total_descs / num_mods;
+	unsigned int descs_per_file = total_descs / num_files;
+	unsigned int descs_per_func = total_descs / num_funcs;
+
+	bt = kzalloc_obj(*bt, GFP_KERNEL);
+	if (!bt)
+		return -ENOMEM;
+
+	bonsai_init(bt);
+	bonsai_init_hint(bt, num_mods + num_files + num_funcs, GFP_KERNEL);
+
+	/* 0. Stream monotonic mods (tag 1) */
+	for (i = 0; i < num_mods; i++) {
+		unsigned long s = (1ULL << 60) | (i * descs_per_mod);
+		unsigned long e = (1ULL << 60) | ((i + 1) * descs_per_mod - 1);
+		void *val = (void *)(unsigned long)(0x10000 + i);
+
+		bonsai_store_range(bt, s, e, val, GFP_KERNEL);
+	}
+
+	/* 1. Stream monotonic files (tag 2) */
+	for (i = 0; i < num_files; i++) {
+		unsigned long s = (2ULL << 60) | (i * descs_per_file);
+		unsigned long e = (2ULL << 60) | ((i + 1) * descs_per_file - 1);
+		void *val = (void *)(unsigned long)(0x20000 + i);
+
+		bonsai_store_range(bt, s, e, val, GFP_KERNEL);
+	}
+
+	/* 2. Stream monotonic funcs (tag 3) */
+	for (i = 0; i < num_funcs; i++) {
+		unsigned long s = (3ULL << 60) | (i * descs_per_func);
+		unsigned long e = (3ULL << 60) | ((i + 1) * descs_per_func - 1);
+		void *val = (void *)(unsigned long)(0x30000 + i);
+
+		bonsai_store_range(bt, s, e, val, GFP_KERNEL);
+	}
+
+	bonsai_seal(bt);
+
+	/* Verify tree height >= 3 (deep multi-level tree at scale) */
+	if (bt->height < 3) {
+		pr_err("tagged scale test: expected height >= 3, got %u\n", bt->height);
+		errs++;
+	}
+
+	/* 3. Probe across all items and tags */
+	for (i = 0; i < 2000; i++) {
+		unsigned long addr = get_random_u32_below(total_descs);
+		unsigned int exp_mod_idx = addr / descs_per_mod;
+		unsigned int exp_file_idx = addr / descs_per_file;
+		unsigned int exp_func_idx = addr / descs_per_func;
+		void *exp_mod = (void *)(unsigned long)(0x10000 + exp_mod_idx);
+		void *exp_file = (void *)(unsigned long)(0x20000 + exp_file_idx);
+		void *exp_func = (void *)(unsigned long)(0x30000 + exp_func_idx);
+
+		void *m = bonsai_lookup(bt, (1ULL << 60) | addr);
+		void *f = bonsai_lookup(bt, (2ULL << 60) | addr);
+		void *fn = bonsai_lookup(bt, (3ULL << 60) | addr);
+		void *unused = bonsai_lookup(bt, (4ULL << 60) | addr);
+
+		if (m != exp_mod) {
+			if (errs < 5)
+				pr_err("tagged scale: mod mismatch at %lu: got %p exp %p\n",
+				       addr, m, exp_mod);
+			errs++;
+		}
+		if (f != exp_file) {
+			if (errs < 5)
+				pr_err("tagged scale: file mismatch at %lu: got %p exp %p\n",
+				       addr, f, exp_file);
+			errs++;
+		}
+		if (fn != exp_func) {
+			if (errs < 5)
+				pr_err("tagged scale: func mismatch at %lu: got %p exp %p\n",
+				       addr, fn, exp_func);
+			errs++;
+		}
+		if (unused != NULL) {
+			if (errs < 5)
+				pr_err("tagged scale: unused tag 4 returned non-NULL (%p)\n",
+				       unused);
+			errs++;
+		}
+	}
+
+	bonsai_destroy(bt);
+	kfree(bt);
+
+	if (errs) {
+		pr_err("tagged scale multilevel test: FAIL (%u errors)\n", errs);
+		return -EINVAL;
+	}
+
+	pr_info("tagged scale multilevel test (5550 intervals, height=%u): PASS\n",
+		bt->height);
+	return 0;
+}
+
 static int test_bonsai_maple_stress_equivalence(unsigned int num_intervals)
 {
 	struct flat_interval *flat_table;
@@ -485,6 +591,9 @@ static int __init test_bonsai_init(void)
 		do_stress, do_bench, max_scale, num_lookups);
 
 	if (test_bonsai_invalidation())
+		failures++;
+
+	if (test_bonsai_tagged_multilevel())
 		failures++;
 
 	if (do_stress) {

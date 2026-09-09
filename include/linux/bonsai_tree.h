@@ -19,14 +19,15 @@ enum bonsai_node_type {
 };
 
 /*
- * Common 8-byte metadata located at offset 0 in all 256-byte nodes.
+ * Common 8-byte metadata located at offset 0 in all 256-byte nodes:
+ * 1-byte micro-header (type & pivot count) + 7-byte extended filter mask.
  */
 struct bonsai_meta {
-	u16 parent_idx;		/* Offset 0..1 */
-	u8 parent_slot;		/* Offset 2 */
-	u8 node_type;		/* Offset 3 (BONSAI_TYPE_LEAF / BRANCH_8 / BRANCH_16) */
-	u8 num_pivots;		/* Offset 4 */
-	u8 _pad[3];		/* Offset 5..7 -> Total: 8 bytes */
+	u8 num_pivots:5;	/* Bits 0..4: active pivot count (0..31) */
+	u8 node_type:3;		/* Bits 5..7: BONSAI_TYPE_LEAF / BRANCH_8 / BRANCH_16 */
+	u8 tag_mask;		/* Bitmask of tags present in this node/subtree */
+	u16 line_floor;		/* Lowest line number in this node/subtree */
+	u32 class_mask;		/* Bitmask of class_ids present in this node/subtree */
 };
 
 /*

@@ -181,12 +181,48 @@ const char *bonsai_copy_string_pool(struct bonsai_tree *bt, const char *src, siz
 }
 EXPORT_SYMBOL_GPL(bonsai_copy_string_pool);
 
+static u8 bonsai_propagate_meta(struct bonsai_tree *bt, u16 node_idx)
+{
+	union bonsai_node *node = bonsai_node_at(bt, node_idx);
+	u8 mask = 0;
+	int i, num_children;
+
+	if (!node)
+		return 0;
+
+	if (node->m.node_type == BONSAI_TYPE_LEAF) {
+		for (i = 0; i < node->l.meta.num_pivots; i++) {
+			u8 tag_bit = (node->l.pivot[i] >> 60) & 0xF;
+
+			if (tag_bit)
+				mask |= BIT(tag_bit);
+		}
+		node->m.tag_mask = mask;
+		return mask;
+	}
+
+	num_children = node->m.num_pivots + 1;
+	for (i = 0; i < num_children; i++) {
+		u16 child_idx = (node->m.node_type == BONSAI_TYPE_BRANCH_8)
+			? node->b8.child_idx[i]
+			: node->b16.child_idx[i];
+
+		if (child_idx)
+			mask |= bonsai_propagate_meta(bt, child_idx);
+	}
+	node->m.tag_mask = mask;
+	return mask;
+}
+
 void bonsai_seal(struct bonsai_tree *bt)
 {
 	if (!bt)
 		return;
 
 	bt->is_sealed = true;
+
+	if (bt->root_idx)
+		bonsai_propagate_meta(bt, bt->root_idx);
 
 	/* Shrink-to-fit: trim over-allocated slab0 tail back to exact node bytes */
 	if (bt->num_node_slabs == 1 && bt->node_count < bt->slab0_cap_nodes &&
@@ -260,6 +296,7 @@ void *bonsai_lookup(const struct bonsai_tree *bt, unsigned long index)
 {
 	union bonsai_node *curr;
 	u16 curr_idx;
+	u8 tag_bit = (index >> 60) & 0xF;
 
 	if (!bt || !bt->root_idx)
 		return NULL;
@@ -267,6 +304,9 @@ void *bonsai_lookup(const struct bonsai_tree *bt, unsigned long index)
 	if (likely(bt->height == 1)) {
 		curr = (union bonsai_node *)bt->node_slabs[0];
 		if (likely(curr && curr->m.node_type == BONSAI_TYPE_LEAF)) {
+			if (tag_bit && curr->m.tag_mask && !(curr->m.tag_mask & BIT(tag_bit)))
+				return NULL;
+
 			int slot = leaf_find_slot(&curr->l, index);
 
 			if (slot < curr->l.meta.num_pivots && index <= curr->l.pivot[slot])
@@ -284,6 +324,9 @@ void *bonsai_lookup(const struct bonsai_tree *bt, unsigned long index)
 	       curr->m.node_type == BONSAI_TYPE_BRANCH_16) {
 		int slot;
 
+		if (tag_bit && curr->m.tag_mask && !(curr->m.tag_mask & BIT(tag_bit)))
+			return NULL;
+
 		if (curr->m.node_type == BONSAI_TYPE_BRANCH_8) {
 			slot = branch_8_find_child(&curr->b8, index);
 			curr_idx = curr->b8.child_idx[slot];
@@ -300,6 +343,9 @@ void *bonsai_lookup(const struct bonsai_tree *bt, unsigned long index)
 	}
 
 	if (curr->m.node_type == BONSAI_TYPE_LEAF) {
+		if (tag_bit && curr->m.tag_mask && !(curr->m.tag_mask & BIT(tag_bit)))
+			return NULL;
+
 		int slot = leaf_find_slot(&curr->l, index);
 
 		if (slot < curr->l.meta.num_pivots && index <= curr->l.pivot[slot])
@@ -380,10 +426,13 @@ EXPORT_SYMBOL_GPL(bonsai_invalidate);
 static int leaf_insert(struct bonsai_leaf *leaf, unsigned long index, void *val)
 {
 	int i, slot = leaf_find_slot(leaf, index);
+	u8 tag_bit = (index >> 60) & 0xF;
 
 	/* Exact match overwrite */
 	if (slot < leaf->meta.num_pivots && leaf->pivot[slot] == index) {
 		leaf->slot[slot] = val;
+		if (tag_bit)
+			leaf->meta.tag_mask |= BIT(tag_bit);
 		return 0;
 	}
 
@@ -400,6 +449,8 @@ static int leaf_insert(struct bonsai_leaf *leaf, unsigned long index, void *val)
 	leaf->pivot[slot] = index;
 	leaf->slot[slot] = val;
 	leaf->meta.num_pivots++;
+	if (tag_bit)
+		leaf->meta.tag_mask |= BIT(tag_bit);
 	return 0;
 }
 
@@ -414,6 +465,7 @@ int bonsai_store_range(struct bonsai_tree *bt, unsigned long first,
 	int ret, split_mid, i, d;
 	u16 insert_child_idx;
 	unsigned long insert_pivot;
+	u8 insert_tag_mask = 0;
 
 	if (!bt || WARN_ON_ONCE(bt->is_sealed))
 		return -EPERM;
@@ -425,6 +477,8 @@ int bonsai_store_range(struct bonsai_tree *bt, unsigned long first,
 		curr->l.pivot[0] = last;
 		curr->l.slot[0] = val;
 		curr->l.meta.num_pivots = 1;
+		if ((last >> 60) & 0xF)
+			curr->m.tag_mask |= BIT((last >> 60) & 0xF);
 		bt->root_idx = bonsai_node_idx(bt, curr);
 		bt->height = 1;
 		bt->entry_count = 1;
@@ -465,6 +519,14 @@ int bonsai_store_range(struct bonsai_tree *bt, unsigned long first,
 	leaf = curr;
 	ret = leaf_insert(&leaf->l, last, val);
 	if (ret == 0) {
+		if ((last >> 60) & 0xF) {
+			for (d = 0; d < depth; d++) {
+				union bonsai_node *anc = bonsai_node_at(bt, path_idx[d]);
+
+				if (anc)
+					anc->m.tag_mask |= BIT((last >> 60) & 0xF);
+			}
+		}
 		bt->entry_count++;
 		return 0;
 	}
@@ -483,12 +545,16 @@ int bonsai_store_range(struct bonsai_tree *bt, unsigned long first,
 		new_leaf->l.pivot[0] = last;
 		new_leaf->l.slot[0] = val;
 		new_leaf->l.meta.num_pivots = 1;
+		if ((last >> 60) & 0xF)
+			new_leaf->m.tag_mask |= BIT((last >> 60) & 0xF);
 	} else {
 		/* Random insertion: 50/50 midpoint split */
 		split_mid = leaf->l.meta.num_pivots / 2;
 		for (i = split_mid; i < leaf->l.meta.num_pivots; i++) {
 			new_leaf->l.pivot[i - split_mid] = leaf->l.pivot[i];
 			new_leaf->l.slot[i - split_mid] = leaf->l.slot[i];
+			if ((leaf->l.pivot[i] >> 60) & 0xF)
+				new_leaf->m.tag_mask |= BIT((leaf->l.pivot[i] >> 60) & 0xF);
 			leaf->l.pivot[i] = 0;
 			leaf->l.slot[i] = NULL;
 		}
@@ -500,6 +566,8 @@ int bonsai_store_range(struct bonsai_tree *bt, unsigned long first,
 		else
 			leaf_insert(&new_leaf->l, last, val);
 	}
+
+	insert_tag_mask = leaf->m.tag_mask | new_leaf->m.tag_mask;
 
 	/* 3. If leaf was root (depth == 0), create a new branch root */
 	if (depth == 0) {
@@ -527,6 +595,7 @@ int bonsai_store_range(struct bonsai_tree *bt, unsigned long first,
 			new_root->b16.child_idx[1] = new_leaf_idx;
 			new_root->b16.meta.num_pivots = 1;
 		}
+		new_root->m.tag_mask = insert_tag_mask;
 
 		bt->root_idx = new_root_idx;
 		bt->height = 2;
@@ -564,6 +633,14 @@ int bonsai_store_range(struct bonsai_tree *bt, unsigned long first,
 				node->b16.pivot[slot] = insert_pivot;
 				node->b16.child_idx[slot + 1] = insert_child_idx;
 				node->b16.meta.num_pivots++;
+			}
+			if ((last >> 60) & 0xF) {
+				for (i = 0; i <= d; i++) {
+					union bonsai_node *anc = bonsai_node_at(bt, path_idx[i]);
+
+					if (anc)
+						anc->m.tag_mask |= BIT((last >> 60) & 0xF);
+				}
 			}
 			bt->entry_count++;
 			return 0;
@@ -699,6 +776,9 @@ int bonsai_store_range(struct bonsai_tree *bt, unsigned long first,
 		new_root->b16.child_idx[1] = insert_child_idx;
 		new_root->b16.meta.num_pivots = 1;
 	}
+	new_root->m.tag_mask = insert_tag_mask;
+	if ((last >> 60) & 0xF)
+		new_root->m.tag_mask |= BIT((last >> 60) & 0xF);
 
 	bt->root_idx = new_root_idx;
 	bt->height++;
