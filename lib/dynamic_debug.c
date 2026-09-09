@@ -42,6 +42,7 @@
 #include <linux/netdevice.h>
 #include <linux/zstd.h>
 #include <linux/vmalloc.h>
+#include <linux/bonsai_tree.h>
 
 #include <rdma/ib_verbs.h>
 
@@ -57,6 +58,7 @@ extern struct ddebug_class_user __stop___dyndbg_class_users[];
 struct ddebug_table {
 	struct list_head link;
 	struct _ddebug_info info;
+	struct bonsai_tree site_map;
 	void *compressed_sites;
 	unsigned long compressed_len;
 };
@@ -114,7 +116,27 @@ MODULE_PARM_DESC(verbose, " dynamic_debug/control processing "
  * non-overlapping) ranges intrinsically.  At runtime, they provide
  * values for use in `cat control` & `echo $cmd >control`
  */
-static DEFINE_MTREE(dd_site_map);
+static struct bonsai_tree dd_builtin_site_map = BONSAI_TREE_INIT;
+static struct bonsai_tree dd_module_dispatch = BONSAI_TREE_INIT;
+
+static void *dd_builtin_compressed_sites;
+static int ddebug_reconstruct_site_map(struct ddebug_table *dt);
+
+static inline struct bonsai_tree *ddebug_get_site_map(struct ddebug_table *dt)
+{
+	bool is_builtin = !dt || (dt->info.descs.start >= __start___dyndbg_descs &&
+				  dt->info.descs.start < __stop___dyndbg_descs);
+
+	if (is_builtin) {
+		if (!dd_builtin_site_map.root_idx && dd_builtin_compressed_sites)
+			ddebug_reconstruct_site_map(NULL);
+		return &dd_builtin_site_map;
+	}
+
+	if (!dt->site_map.root_idx && dt->compressed_sites)
+		ddebug_reconstruct_site_map(dt);
+	return &dt->site_map;
+}
 
 #define DD_KEY_TAG_SHIFT	60
 #define DD_KEY_TAG_MASK		(0xFULL << DD_KEY_TAG_SHIFT)
@@ -134,9 +156,11 @@ static DEFINE_SPINLOCK(pr_prefixes_lock);
 static unsigned int pr_prefixes_count;
 
 static unsigned long ddebug_prefix_key(const struct _ddebug *desc);
-static void ddebug_cache_prefix(const struct _ddebug *dp, unsigned int flags);
+static void ddebug_cache_prefix(struct ddebug_table *dt,
+				const struct _ddebug *dp,
+				unsigned int flags);
 static void ddebug_drop_cached_prefix(const struct _ddebug *dp);
-static int ddebug_reconstruct_site_map(void);
+static int ddebug_reconstruct_site_map(struct ddebug_table *dt);
 #define prefix_flags(flags)  (flags & _DPRINTK_FLAGS_INCL_LOOKUP)
 
 /* Return the path relative to source root */
@@ -303,15 +327,23 @@ static inline bool ddebug_class_has_param(const struct ddebug_class_map *map)
 /* re-framed as a policy choice */
 #define ddebug_class_wants_protection(map) (ddebug_class_has_param(map))
 
+static inline struct bonsai_tree *ddebug_resolve_tree_for_desc(const struct _ddebug *dp)
+{
+	struct ddebug_table *dt;
+
+	if (dp >= __start___dyndbg_descs && dp < __stop___dyndbg_descs)
+		return ddebug_get_site_map(NULL);
+
+	dt = bonsai_lookup(&dd_module_dispatch, (unsigned long)dp);
+	return dt ? ddebug_get_site_map(dt) : NULL;
+}
+
 #define DEFINE_DYNDBG_SITE_ACCESSOR(column, tag)		\
 static const char *desc_##column(struct _ddebug const *dp)	\
 {								\
 	unsigned long key = ddebug_site_tag_key((unsigned long)dp, tag); \
-	void *ret;						\
-								\
-	rcu_read_lock();					\
-	ret = mtree_load(&dd_site_map, key);			\
-	rcu_read_unlock();					\
+	struct bonsai_tree *bt = ddebug_resolve_tree_for_desc(dp); \
+	void *ret = bt ? bonsai_lookup(bt, key) : NULL;		\
 	return (const char *)ret ?: "unknown";			\
 }
 
@@ -319,28 +351,38 @@ DEFINE_DYNDBG_SITE_ACCESSOR(function, DD_TAG_FUNC)
 DEFINE_DYNDBG_SITE_ACCESSOR(filename, DD_TAG_FILE)
 DEFINE_DYNDBG_SITE_ACCESSOR(modname, DD_TAG_MOD)
 
-static void ddebug_resolve_site(struct maple_tree *mt, const struct _ddebug *dp,
-				const char **mod, const char **file, const char **func)
+static void ddebug_resolve_site(const struct bonsai_tree *bt,
+				const struct _ddebug *dp,
+				const char **mod,
+				const char **file,
+				const char **func)
 {
 	unsigned long addr = (unsigned long)dp;
 
+	if (!bt)
+		return;
+
 	if (mod)
-		*mod = mtree_load(mt, ddebug_site_tag_key(addr, DD_TAG_MOD)) ?: "unknown";
+		*mod = bonsai_lookup(bt, ddebug_site_tag_key(addr, DD_TAG_MOD)) ?: "unknown";
 	if (file)
-		*file = mtree_load(mt, ddebug_site_tag_key(addr, DD_TAG_FILE)) ?: "unknown";
+		*file = bonsai_lookup(bt, ddebug_site_tag_key(addr, DD_TAG_FILE)) ?: "unknown";
 	if (func)
-		*func = mtree_load(mt, ddebug_site_tag_key(addr, DD_TAG_FUNC)) ?: "unknown";
+		*func = bonsai_lookup(bt, ddebug_site_tag_key(addr, DD_TAG_FUNC)) ?: "unknown";
 }
 static bool ddebug_match_desc(const struct ddebug_query *query,
 			      struct _ddebug *dp,
 			      struct _ddebug_info *di,
 			      int selected_class)
 {
-	struct ddebug_class_map *site_map;
+	struct ddebug_class_map *class_map;
 	const char *dp_filename = NULL, *dp_function = NULL;
+	struct ddebug_table *dt = (di->descs.start >= __start___dyndbg_descs &&
+				   di->descs.start < __stop___dyndbg_descs)
+				   ? NULL : container_of(di, struct ddebug_table, info);
+	const struct bonsai_tree *bt = ddebug_get_site_map(dt);
 
 	/* get site vals needed to match this query */
-	ddebug_resolve_site(&dd_site_map, dp, NULL,
+	ddebug_resolve_site(bt, dp, NULL,
 			    query->filename ? &dp_filename : NULL,
 			    query->function ? &dp_function : NULL);
 
@@ -402,14 +444,14 @@ static bool ddebug_match_desc(const struct ddebug_query *query,
 		return true;
 	}
 	/* site is class'd */
-	site_map = ddebug_find_map_by_class_id(di, dp->class_id);
-	if (!site_map) {
+	class_map = ddebug_find_map_by_class_id(di, dp->class_id);
+	if (!class_map) {
 		pr_warn_ratelimited("unknown class_id %d, check %s's CLASSMAP definitions\n",
 				    dp->class_id, di->mod_name);
 		return false;
 	}
 	/* module(-param) decides protection */
-	return !ddebug_class_wants_protection(site_map);
+	return !ddebug_class_wants_protection(class_map);
 }
 
 /*
@@ -430,10 +472,6 @@ static int ddebug_change(const struct ddebug_query *query, struct flag_settings 
 	/* search for matching ddebugs */
 	mutex_lock(&ddebug_lock);
 
-	/* Reconstruct the global site map if it was shrunk */
-	if (ddebug_reconstruct_site_map())
-		pr_warn("Failed to reconstruct site map\n");
-
 	list_for_each_entry(dt, &ddebug_tables, link) {
 		struct _ddebug_info *di = &dt->info;
 		struct ddebug_class_map *mods_map;
@@ -442,6 +480,9 @@ static int ddebug_change(const struct ddebug_query *query, struct flag_settings 
 		if (query->module &&
 		    !match_wildcard(query->module, di->mod_name))
 			continue;
+
+		if (ddebug_reconstruct_site_map(dt))
+			pr_warn("Failed to reconstruct site map for %s\n", di->mod_name);
 
 		selected_class = _DPRINTK_CLASS_DFLT;
 		if (query->class_string) {
@@ -466,7 +507,7 @@ static int ddebug_change(const struct ddebug_query *query, struct flag_settings 
 			if (prefix_flags(dp->flags) != prefix_flags(newflags)) {
 				ddebug_drop_cached_prefix(dp);
 				if (newflags & _DPRINTK_FLAGS_INCL_LOOKUP)
-					ddebug_cache_prefix(dp, newflags);
+					ddebug_cache_prefix(dt, dp, newflags);
 			}
 
 #ifdef CONFIG_JUMP_LABEL
@@ -1460,8 +1501,8 @@ static int ddebug_proc_show(struct seq_file *m, void *p)
 		return 0;
 	}
 
-	ddebug_reconstruct_site_map();
-	ddebug_resolve_site(&dd_site_map, dp, NULL, &filename, &function);
+	ddebug_reconstruct_site_map(iter->table);
+	ddebug_resolve_site(ddebug_get_site_map(iter->table), dp, NULL, &filename, &function);
 
 	seq_printf(m, "%s:%u [%s]%s =%s \"",
 		   trim_prefix(filename), dp->lineno,
@@ -1713,7 +1754,7 @@ static int ddebug_class_user_overlap(struct ddebug_class_user *cli,
 	return 0;
 }
 
-static void ddebug_store_tagged_range(struct maple_tree *mt, const struct _ddebug *start,
+static void ddebug_store_tagged_range(struct bonsai_tree *bt, const struct _ddebug *start,
 				      const struct _ddebug *next, const char *kind,
 				      const char *name, unsigned long tag)
 {
@@ -1722,7 +1763,7 @@ static void ddebug_store_tagged_range(struct maple_tree *mt, const struct _ddebu
 	int rc, reps = next - start;
 
 	v3pr_info("%3d debugs in %s: %s\n", reps, kind, name);
-	rc = mtree_store_range(mt, first, last, (void *)name, GFP_KERNEL);
+	rc = bonsai_store_range(bt, first, last, (void *)name, GFP_KERNEL);
 	if (rc)
 		pr_err("%s:%s range store failed: %d\n", kind, name, rc);
 }
@@ -1747,10 +1788,9 @@ static void ddebug_log_compression_stats(int ct_sites, int mods,
 {
 	int ct_ranges = mods + files + funcs;
 	int before = ct_sites * sizeof(struct _ddebug_site);
-
-	int estimated_nodes = (ct_ranges + MAPLE_NODE_SLOTS - 1) /
-		MAPLE_NODE_SLOTS;
-	int overhead = estimated_nodes * sizeof(struct maple_node);
+	int estimated_nodes = (ct_ranges + BONSAI_LEAF_SLOTS - 2) /
+		(BONSAI_LEAF_SLOTS - 1);
+	int overhead = estimated_nodes * BONSAI_NODE_SIZE;
 	int net_savings = before - overhead;
 
 	v2pr_info("condensed %d sites into %d mods, %d files, %d funcs\n",
@@ -1760,7 +1800,7 @@ static void ddebug_log_compression_stats(int ct_sites, int mods,
 }
 
 static int ddebug_grow_tree(struct _ddebug_info *di,
-			    struct maple_tree *mt,
+			    struct bonsai_tree *bt,
 			    const char *kind,
 			    const char *(*key_fn)(const struct _ddebug_site *),
 			    unsigned long tag)
@@ -1787,7 +1827,7 @@ static int ddebug_grow_tree(struct _ddebug_info *di,
 		if (key_fn(site_range_start) != key_fn(site_p) &&
 		    !!strcmp(key_fn(site_range_start), key_fn(site_p))) {
 
-			ddebug_store_tagged_range(mt, range_start, p, kind,
+			ddebug_store_tagged_range(bt, range_start, p, kind,
 						  key_fn(site_range_start), tag);
 			count++;
 			range_start = p;
@@ -1795,7 +1835,7 @@ static int ddebug_grow_tree(struct _ddebug_info *di,
 	}
 	site_range_start = &di->sites.start[range_start -
 					    di->descs.start];
-	ddebug_store_tagged_range(mt, range_start, p, kind,
+	ddebug_store_tagged_range(bt, range_start, p, kind,
 				  key_fn(site_range_start), tag);
 	count++;
 
@@ -1909,63 +1949,62 @@ static int ddebug_decompress_sites(void *src, unsigned long src_len,
 	return 0;
 }
 
-static void ddebug_condense_sites(struct _ddebug_info *di);
+static void ddebug_condense_sites(struct _ddebug_info *di, struct bonsai_tree *bt);
 
-static int ddebug_reconstruct_site_map(void)
+static int ddebug_reconstruct_site_map(struct ddebug_table *dt)
 {
-	struct ddebug_table *dt;
 	struct _ddebug_info di;
 	struct _ddebug_site *decompressed_sites = NULL;
+	struct bonsai_tree *bt;
 	int ret;
+	bool is_builtin = !dt || (dt->info.descs.start >= __start___dyndbg_descs &&
+				  dt->info.descs.start < __stop___dyndbg_descs);
 
-	if (!mtree_empty(&dd_site_map))
-		return 0;
+	if (is_builtin) {
+		if (dd_builtin_site_map.root_idx)
+			return 0;
+		if (!dd_builtin_compressed_sites)
+			return -ENODATA;
+		bt = &dd_builtin_site_map;
+	} else {
+		if (dt->site_map.root_idx)
+			return 0;
+		if (!dt->compressed_sites)
+			return -ENODATA;
+		bt = &dt->site_map;
+	}
 
-	/* 1. Reconstruct built-in site map */
-	if (dd_builtin_compressed_sites) {
-		unsigned int count = __stop___dyndbg_descs - __start___dyndbg_descs;
+	bonsai_init(bt);
+
+	/* Prepare temporary di for condensing */
+	if (is_builtin) {
+		di.descs.start = __start___dyndbg_descs;
+		di.descs.len = __stop___dyndbg_descs - __start___dyndbg_descs;
+		di.sites.len = di.descs.len;
 
 		ret = ddebug_decompress_sites(dd_builtin_compressed_sites,
 					      dd_builtin_compressed_len,
-					      &decompressed_sites, count);
-		if (ret)
-			return ret;
+					      &decompressed_sites, di.sites.len);
+	} else {
+		di = dt->info;
+		di.sites.len = dt->info.descs.len;
 
-		di.descs.start = __start___dyndbg_descs;
-		di.descs.len = count;
-		di.sites.start = decompressed_sites;
-		di.sites.len = count;
-
-		ddebug_condense_sites(&di);
-		kvfree(decompressed_sites);
+		ret = ddebug_decompress_sites(dt->compressed_sites,
+					      dt->compressed_len,
+					      &decompressed_sites, di.sites.len);
 	}
 
-	/* 2. Reconstruct loadable module site maps */
-	list_for_each_entry(dt, &ddebug_tables, link) {
-		if (dt->info.descs.start >= __start___dyndbg_descs &&
-		    dt->info.descs.start < __stop___dyndbg_descs)
-			continue;
+	if (ret)
+		return ret;
 
-		if (dt->compressed_sites) {
-			ret = ddebug_decompress_sites(dt->compressed_sites,
-						      dt->compressed_len,
-						      &decompressed_sites,
-						      dt->info.descs.len);
-			if (ret)
-				continue;
-
-			di = dt->info;
-			di.sites.start = decompressed_sites;
-			di.sites.len = dt->info.descs.len;
-
-			ddebug_condense_sites(&di);
-			kvfree(decompressed_sites);
-		}
-	}
+	di.sites.start = decompressed_sites;
+	ddebug_condense_sites(&di, bt);
+	kvfree(decompressed_sites);
 
 	return 0;
 }
-static void ddebug_condense_sites(struct _ddebug_info *di)
+
+static void ddebug_condense_sites(struct _ddebug_info *di, struct bonsai_tree *bt)
 {
 	int funcs = 0, files = 0, mods = 0;
 
@@ -1975,13 +2014,20 @@ static void ddebug_condense_sites(struct _ddebug_info *di)
 	if (WARN_ON(di->descs.len != di->sites.len))
 		return;
 
-	funcs = ddebug_grow_tree(di, &dd_site_map,
-				 "func", ddebug_get_function, DD_TAG_FUNC);
-	files = ddebug_grow_tree(di, &dd_site_map,
-				 "file", ddebug_get_filename, DD_TAG_FILE);
-	mods = ddebug_grow_tree(di, &dd_site_map,
-				"mod", ddebug_get_modname, DD_TAG_MOD);
+	bonsai_init_hint(bt, di->descs.len, GFP_KERNEL);
 
+	/*
+	 * Hybrid-by-ordering: stream tags monotonically (mods -> files -> funcs).
+	 * Stacks module and all file metadata into Leaf 0 with 100% append density.
+	 */
+	mods = ddebug_grow_tree(di, bt,
+				"mod", ddebug_get_modname, DD_TAG_MOD);
+	files = ddebug_grow_tree(di, bt,
+				 "file", ddebug_get_filename, DD_TAG_FILE);
+	funcs = ddebug_grow_tree(di, bt,
+				 "func", ddebug_get_function, DD_TAG_FUNC);
+
+	bonsai_seal(bt);
 	ddebug_log_compression_stats(di->descs.len, mods, files, funcs);
 	di->sites.len = 0;
 }
@@ -2029,7 +2075,8 @@ static int ddebug_add_module(struct _ddebug_info *di)
 	if (dt->info.sites.len) {
 		unsigned int count = dt->info.sites.len;
 
-		ddebug_condense_sites(&dt->info);
+		bonsai_init(&dt->site_map);
+		ddebug_condense_sites(&dt->info, &dt->site_map);
 
 		/* Compress the sites data so we can shrink the tree later */
 		ddebug_compress_sites(dt->info.mod_name, dt->info.sites.start, count,
@@ -2082,6 +2129,14 @@ static int ddebug_add_module(struct _ddebug_info *di)
 
 	mutex_lock(&ddebug_lock);
 	list_add_tail(&dt->link, &ddebug_tables);
+	if (dt->info.descs.len &&
+	    !(dt->info.descs.start >= __start___dyndbg_descs &&
+	      dt->info.descs.start < __stop___dyndbg_descs)) {
+		unsigned long start = (unsigned long)dt->info.descs.start;
+		unsigned long end = (unsigned long)&dt->info.descs.start[dt->info.descs.len - 1];
+
+		bonsai_store_range(&dd_module_dispatch, start, end, dt, GFP_KERNEL);
+	}
 	mutex_unlock(&ddebug_lock);
 	if (dt->info.maps.len)
 		ddebug_apply_class_maps(&dt->info);
@@ -2142,32 +2197,33 @@ int ddebug_dyndbg_module_param_cb(char *param, char *val, const char *module)
 static void ddebug_table_free(struct ddebug_table *dt)
 {
 	list_del_init(&dt->link);
+	bonsai_destroy(&dt->site_map);
 	kvfree(dt->compressed_sites);
 	kfree(dt);
 }
 
 /*
- * clear the 3 maple trees containing __dyndbg_sites info of their
+ * clear the bonsai tree containing __dyndbg_sites info of their
  * contents for a module being rmmod'd.
  */
-static void ddebug_module_sites_clear(const struct _ddebug_info *di)
+static void ddebug_module_sites_clear(struct ddebug_table *dt)
 {
-	unsigned long start = (unsigned long) di->descs.start;
-	unsigned long end = (unsigned long) &di->descs.start[di->descs.len - 1];
-	unsigned long tags[] = { DD_TAG_MOD, DD_TAG_FILE, DD_TAG_FUNC };
-	MA_STATE(mas, &dd_site_map, 0, 0);
-	int i;
+	if (dt->info.descs.len &&
+	    !(dt->info.descs.start >= __start___dyndbg_descs &&
+	      dt->info.descs.start < __stop___dyndbg_descs)) {
+		unsigned long start = (unsigned long)dt->info.descs.start;
+		unsigned long end = (unsigned long)&dt->info.descs.start[dt->info.descs.len - 1];
+
+		bonsai_store_range(&dd_module_dispatch, start, end, NULL, GFP_KERNEL);
+	}
+
+	if (!dt->site_map.root_idx)
+		return;
 
 	v2pr_info("clearing %3d debugs of removed module %s\n",
-		  di->descs.len, di->mod_name);
+		  dt->info.descs.len, dt->info.mod_name);
 
-	mas_lock(&mas);
-	for (i = 0; i < ARRAY_SIZE(tags); i++) {
-		mas_set_range(&mas, ddebug_site_tag_key(start, tags[i]),
-				    ddebug_site_tag_key(end, tags[i]));
-		mas_erase(&mas);
-	}
-	mas_unlock(&mas);
+	bonsai_destroy(&dt->site_map);
 }
 
 /*
@@ -2192,7 +2248,7 @@ static int ddebug_remove_module(const char *mod_name)
 			for_subvec(i, dp, &dt->info, descs)
 				ddebug_drop_cached_prefix(dp);
 
-			ddebug_module_sites_clear(&dt->info);
+			ddebug_module_sites_clear(dt);
 			ddebug_table_free(dt);
 			ret = 0;
 			break;
@@ -2261,7 +2317,9 @@ static unsigned long ddebug_prefix_key(const struct _ddebug *desc)
 	return ddebug_pack_key((unsigned long)desc, prefix_flags(desc->flags));
 }
 
-static void ddebug_cache_prefix(const struct _ddebug *dp, unsigned int flags)
+static void ddebug_cache_prefix(struct ddebug_table *dt,
+				const struct _ddebug *dp,
+				unsigned int flags)
 {
 	const char *mod = NULL, *file = NULL, *func = NULL;
 	char buf[PREFIX_SIZE];
@@ -2273,7 +2331,7 @@ static void ddebug_cache_prefix(const struct _ddebug *dp, unsigned int flags)
 	if (!(flags & _DPRINTK_FLAGS_INCL_LOOKUP))
 		return;
 
-	ddebug_resolve_site(&dd_site_map, dp,
+	ddebug_resolve_site(ddebug_get_site_map(dt), dp,
 			    (flags & _DPRINTK_FLAGS_INCL_MODNAME) ? &mod : NULL,
 			    (flags & _DPRINTK_FLAGS_INCL_SOURCENAME) ? &file : NULL,
 			    (flags & _DPRINTK_FLAGS_INCL_FUNCNAME) ? &func : NULL);
@@ -2330,10 +2388,18 @@ static unsigned long ddebug_shrinker_count(struct shrinker *shrinker,
 					   struct shrink_control *sc)
 {
 	unsigned long count = 0;
+	struct ddebug_table *dt;
 
-	mutex_lock(&ddebug_lock);
-	if (!mtree_empty(&dd_site_map))
-		count += 1000; /* Arbitrary high cost for site tree */
+	if (!mutex_trylock(&ddebug_lock))
+		return 0;
+
+	if (dd_builtin_site_map.root_idx)
+		count += 1000; /* Arbitrary high cost for built-in tree */
+
+	list_for_each_entry(dt, &ddebug_tables, link) {
+		if (dt->site_map.root_idx)
+			count += 500;
+	}
 
 	if (!mtree_empty(&pr_prefixes))
 		count += pr_prefixes_count;
@@ -2345,17 +2411,27 @@ static unsigned long ddebug_shrinker_count(struct shrinker *shrinker,
 static unsigned long ddebug_shrinker_scan(struct shrinker *shrinker,
 					  struct shrink_control *sc)
 {
+	struct ddebug_table *dt;
 	unsigned long freed = 0;
 
-	mutex_lock(&ddebug_lock);
+	if (!mutex_trylock(&ddebug_lock))
+		return SHRINK_STOP;
 
-	/* 1. Free global site map */
-	if (!mtree_empty(&dd_site_map)) {
-		__mt_destroy(&dd_site_map);
+	/* 1. Free built-in site map */
+	if (dd_builtin_site_map.root_idx) {
+		bonsai_destroy(&dd_builtin_site_map);
 		freed += 1000;
 	}
 
-	/* 2. Free prefix cache */
+	/* 2. Free module site maps */
+	list_for_each_entry(dt, &ddebug_tables, link) {
+		if (dt->site_map.root_idx) {
+			bonsai_destroy(&dt->site_map);
+			freed += 500;
+		}
+	}
+
+	/* 3. Free prefix cache */
 	if (!mtree_empty(&pr_prefixes)) {
 		__mt_destroy(&pr_prefixes);
 		pr_prefixes_count = 0;
@@ -2440,7 +2516,8 @@ static int __init dynamic_debug_init(void)
 		struct _ddebug *range_start = di.descs.start;
 		const char *cur_mod = di.sites.start[0]._modname;
 
-		ddebug_condense_sites(&di);
+		bonsai_init(&dd_builtin_site_map);
+		ddebug_condense_sites(&di, &dd_builtin_site_map);
 		ddebug_compress_sites("builtin", di.sites.start, count,
 				      &dd_builtin_compressed_sites, &dd_builtin_compressed_len);
 
