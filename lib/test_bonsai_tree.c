@@ -72,6 +72,7 @@ static void *bsearch_lookup(struct flat_interval *table, size_t nr, unsigned lon
 
 struct bench_run {
 	u64 build_ns;
+	u64 teardown_ns;
 	u64 seq_ns;
 	u64 rnd_ns;
 	size_t bytes;
@@ -127,7 +128,10 @@ static noinline void bench_##name(struct flat_interval *flat_table,			\
 	t1 = ktime_get();								\
 	res->rnd_ns = ktime_to_ns(ktime_sub(t1, t0));					\
 											\
+	t0 = ktime_get();								\
 	destroy_stmt;									\
+	t1 = ktime_get();								\
+	res->teardown_ns = ktime_to_ns(ktime_sub(t1, t0));				\
 	kfree(tree);									\
 }
 
@@ -240,6 +244,8 @@ static void benchmark_scale(unsigned int num_intervals)
 			bonsai_res.height, maple_res.bytes);
 		pr_info("  Build    : Bonsai=%llu us | Maple=%llu us\n",
 			bonsai_res.build_ns / 1000, maple_res.build_ns / 1000);
+		pr_info("  Teardown : Bonsai=%llu ns | Maple=%llu ns\n",
+			bonsai_res.teardown_ns, maple_res.teardown_ns);
 		pr_info("  Seq Look : BSearch=%llu ns/op | Bonsai=%llu ns/op | Maple=%llu ns/op\n",
 			bsearch_seq_ns / lookups,
 			bonsai_res.seq_ns / lookups,
@@ -817,6 +823,8 @@ static const unsigned int scale_steps[] = {
 struct ddebug_bench_entry {
 	u64 total_ns;
 	u64 avg_ns;
+	u64 teardown_ns;
+	u64 teardown_avg_ns;
 	unsigned int iters;
 	unsigned int items;
 	size_t bytes_allocated;
@@ -834,6 +842,7 @@ static noinline void test_bench_run_clone_bt(unsigned int iters, struct ddebug_b
 	struct _ddebug *descs = NULL;
 	size_t num_descs = 0;
 	ktime_t t0, t1;
+	u64 clone_total_ns = 0, teardown_total_ns = 0;
 	unsigned int i;
 	int ret;
 
@@ -848,16 +857,23 @@ static noinline void test_bench_run_clone_bt(unsigned int iters, struct ddebug_b
 	stats->node_count = bt_live.node_count;
 	stats->bytes_allocated = bt_live.node_count * BONSAI_NODE_SIZE;
 
-	t0 = ktime_get();
 	for (i = 0; i < iters; i++) {
 		bonsai_init(&bt_clone);
+		t0 = ktime_get();
 		bonsai_clone(&bt_live, &bt_clone, GFP_KERNEL);
-		bonsai_destroy(&bt_clone);
-	}
-	t1 = ktime_get();
+		t1 = ktime_get();
+		clone_total_ns += ktime_to_ns(ktime_sub(t1, t0));
 
-	stats->total_ns = ktime_to_ns(ktime_sub(t1, t0));
-	stats->avg_ns = stats->total_ns / (iters ? iters : 1);
+		t0 = ktime_get();
+		bonsai_destroy(&bt_clone);
+		t1 = ktime_get();
+		teardown_total_ns += ktime_to_ns(ktime_sub(t1, t0));
+	}
+
+	stats->total_ns = clone_total_ns;
+	stats->avg_ns = clone_total_ns / (iters ? iters : 1);
+	stats->teardown_ns = teardown_total_ns;
+	stats->teardown_avg_ns = teardown_total_ns / (iters ? iters : 1);
 	bonsai_destroy(&bt_live);
 }
 
@@ -868,6 +884,7 @@ static noinline void test_bench_run_clone_mt(unsigned int iters, struct ddebug_b
 	struct _ddebug *descs = NULL;
 	size_t num_descs = 0;
 	ktime_t t0, t1;
+	u64 build_total_ns = 0, teardown_total_ns = 0;
 	unsigned int i;
 	int ret;
 
@@ -881,16 +898,23 @@ static noinline void test_bench_run_clone_mt(unsigned int iters, struct ddebug_b
 	stats->items = bt_live.entry_count;
 	stats->bytes_allocated = (bt_live.entry_count / 10 + 1) * 256;
 
-	t0 = ktime_get();
 	for (i = 0; i < iters; i++) {
 		mt_init_flags(&mt, 0);
+		t0 = ktime_get();
 		bonsai_to_maple(&bt_live, &mt, GFP_KERNEL);
-		mtree_destroy(&mt);
-	}
-	t1 = ktime_get();
+		t1 = ktime_get();
+		build_total_ns += ktime_to_ns(ktime_sub(t1, t0));
 
-	stats->total_ns = ktime_to_ns(ktime_sub(t1, t0));
-	stats->avg_ns = stats->total_ns / (iters ? iters : 1);
+		t0 = ktime_get();
+		mtree_destroy(&mt);
+		t1 = ktime_get();
+		teardown_total_ns += ktime_to_ns(ktime_sub(t1, t0));
+	}
+
+	stats->total_ns = build_total_ns;
+	stats->avg_ns = build_total_ns / (iters ? iters : 1);
+	stats->teardown_ns = teardown_total_ns;
+	stats->teardown_avg_ns = teardown_total_ns / (iters ? iters : 1);
 	bonsai_destroy(&bt_live);
 }
 
@@ -901,6 +925,7 @@ static noinline void test_bench_run_repot_mt_bt(unsigned int iters, struct ddebu
 	struct _ddebug *descs = NULL;
 	size_t num_descs = 0;
 	ktime_t t0, t1;
+	u64 repot_total_ns = 0, teardown_total_ns = 0;
 	unsigned int i;
 	int ret;
 
@@ -915,20 +940,28 @@ static noinline void test_bench_run_repot_mt_bt(unsigned int iters, struct ddebu
 	stats->iters = iters;
 	stats->items = num_descs * 3;
 
-	t0 = ktime_get();
 	for (i = 0; i < iters; i++) {
 		bonsai_init(&bt_repot);
+		t0 = ktime_get();
 		maple_to_bonsai(&mt_live, &bt_repot, GFP_KERNEL);
+		t1 = ktime_get();
+		repot_total_ns += ktime_to_ns(ktime_sub(t1, t0));
+
 		if (i == iters - 1) {
 			stats->node_count = bt_repot.node_count;
 			stats->bytes_allocated = bt_repot.node_count * BONSAI_NODE_SIZE;
 		}
-		bonsai_destroy(&bt_repot);
-	}
-	t1 = ktime_get();
 
-	stats->total_ns = ktime_to_ns(ktime_sub(t1, t0));
-	stats->avg_ns = stats->total_ns / (iters ? iters : 1);
+		t0 = ktime_get();
+		bonsai_destroy(&bt_repot);
+		t1 = ktime_get();
+		teardown_total_ns += ktime_to_ns(ktime_sub(t1, t0));
+	}
+
+	stats->total_ns = repot_total_ns;
+	stats->avg_ns = repot_total_ns / (iters ? iters : 1);
+	stats->teardown_ns = teardown_total_ns;
+	stats->teardown_avg_ns = teardown_total_ns / (iters ? iters : 1);
 	mtree_destroy(&mt_live);
 }
 
@@ -941,8 +974,9 @@ static int test_bench_show(struct seq_file *m, void *p)
 		return 0;
 	}
 
-	seq_printf(m, "iterations: %u\nitems: %u\ntotal_us: %llu\nns_per_op: %llu\nnode_count: %u\nbytes: %zu\n",
+	seq_printf(m, "iterations: %u\nitems: %u\nbuild_us: %llu\nbuild_ns_per_op: %llu\nteardown_us: %llu\nteardown_ns_per_op: %llu\nnode_count: %u\nbytes: %zu\n",
 		   st->iters, st->items, st->total_ns / 1000, st->avg_ns,
+		   st->teardown_ns / 1000, st->teardown_avg_ns,
 		   st->node_count, st->bytes_allocated);
 	return 0;
 }
@@ -961,9 +995,10 @@ static ssize_t test_bench_clone_bt_write(struct file *file, const char __user *u
 		return -EINVAL;
 
 	test_bench_run_clone_bt(iters, &bench_stats_bt);
-	pr_info("bench_clone_bt: %u iters, %u items, %llu us (%llu ns/op)\n",
+	pr_info("bench_clone_bt: %u iters, %u items, clone %llu us (%llu ns/op), teardown %llu us (%llu ns/op)\n",
 		bench_stats_bt.iters, bench_stats_bt.items,
-		bench_stats_bt.total_ns / 1000, bench_stats_bt.avg_ns);
+		bench_stats_bt.total_ns / 1000, bench_stats_bt.avg_ns,
+		bench_stats_bt.teardown_ns / 1000, bench_stats_bt.teardown_avg_ns);
 
 	return len;
 }
@@ -977,9 +1012,10 @@ static ssize_t test_bench_clone_mt_write(struct file *file, const char __user *u
 		return -EINVAL;
 
 	test_bench_run_clone_mt(iters, &bench_stats_mt);
-	pr_info("bench_clone_mt: %u iters, %u items, %llu us (%llu ns/op)\n",
+	pr_info("bench_clone_mt: %u iters, %u items, graduate %llu us (%llu ns/op), teardown %llu us (%llu ns/op)\n",
 		bench_stats_mt.iters, bench_stats_mt.items,
-		bench_stats_mt.total_ns / 1000, bench_stats_mt.avg_ns);
+		bench_stats_mt.total_ns / 1000, bench_stats_mt.avg_ns,
+		bench_stats_mt.teardown_ns / 1000, bench_stats_mt.teardown_avg_ns);
 
 	return len;
 }
@@ -993,9 +1029,10 @@ static ssize_t test_bench_repot_write(struct file *file, const char __user *ubuf
 		return -EINVAL;
 
 	test_bench_run_repot_mt_bt(iters, &bench_stats_repot);
-	pr_info("bench_repot_mt_bt: %u iters, %u items, %llu us (%llu ns/op)\n",
+	pr_info("bench_repot_mt_bt: %u iters, %u items, repot %llu us (%llu ns/op), teardown %llu us (%llu ns/op)\n",
 		bench_stats_repot.iters, bench_stats_repot.items,
-		bench_stats_repot.total_ns / 1000, bench_stats_repot.avg_ns);
+		bench_stats_repot.total_ns / 1000, bench_stats_repot.avg_ns,
+		bench_stats_repot.teardown_ns / 1000, bench_stats_repot.teardown_avg_ns);
 
 	return len;
 }
@@ -1014,14 +1051,17 @@ static ssize_t test_bench_all_write(struct file *file, const char __user *ubuf,
 
 	pr_info("=== DynDbg Clone / Ingestion Benchmark (%u iters, %u items) ===\n",
 		iters, bench_stats_bt.items);
-	pr_info("  Clone Bonsai    : %llu us (%llu ns/op) | %zu bytes (%u nodes)\n",
+	pr_info("  Clone Bonsai    : clone %llu us (%llu ns/op) | teardown %llu us (%llu ns/op) | %zu bytes (%u nodes)\n",
 		bench_stats_bt.total_ns / 1000, bench_stats_bt.avg_ns,
+		bench_stats_bt.teardown_ns / 1000, bench_stats_bt.teardown_avg_ns,
 		bench_stats_bt.bytes_allocated, bench_stats_bt.node_count);
-	pr_info("  Graduate Maple  : %llu us (%llu ns/op) | ~%zu bytes\n",
+	pr_info("  Graduate Maple  : build %llu us (%llu ns/op) | teardown %llu us (%llu ns/op) | ~%zu bytes\n",
 		bench_stats_mt.total_ns / 1000, bench_stats_mt.avg_ns,
+		bench_stats_mt.teardown_ns / 1000, bench_stats_mt.teardown_avg_ns,
 		bench_stats_mt.bytes_allocated);
-	pr_info("  Repot to Bonsai : %llu us (%llu ns/op) | %zu bytes (%u nodes)\n",
+	pr_info("  Repot to Bonsai : repot %llu us (%llu ns/op) | teardown %llu us (%llu ns/op) | %zu bytes (%u nodes)\n",
 		bench_stats_repot.total_ns / 1000, bench_stats_repot.avg_ns,
+		bench_stats_repot.teardown_ns / 1000, bench_stats_repot.teardown_avg_ns,
 		bench_stats_repot.bytes_allocated, bench_stats_repot.node_count);
 
 	return len;
