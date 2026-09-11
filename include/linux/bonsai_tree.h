@@ -186,6 +186,7 @@ const char *bonsai_copy_string_pool(struct bonsai_tree *bt, const char *src, siz
 
 /* Query & Mutation API */
 void *bonsai_lookup(const struct bonsai_tree *bt, unsigned long index);
+void *bonsai_find(const struct bonsai_tree *bt, unsigned long index);
 int bonsai_invalidate(struct bonsai_tree *bt, unsigned long index);
 int bonsai_store_range(struct bonsai_tree *bt, unsigned long first,
 		       unsigned long last, void *val, gfp_t gfp);

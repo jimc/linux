@@ -444,6 +444,74 @@ void *bonsai_lookup(const struct bonsai_tree *bt, unsigned long index)
 }
 EXPORT_SYMBOL_GPL(bonsai_lookup);
 
+void *bonsai_find(const struct bonsai_tree *bt, unsigned long index)
+{
+	union bonsai_node *curr;
+	u16 curr_idx;
+	u8 tag_bit = (index >> 60) & 0xF;
+
+	if (!bt || !bt->root_idx)
+		return NULL;
+
+	if (likely(bt->height == 1)) {
+		curr = (union bonsai_node *)bt->node_slabs[0];
+		if (likely(curr && curr->m.node_type == BONSAI_TYPE_LEAF)) {
+			int slot;
+
+			if (tag_bit && curr->m.tag_mask && !(curr->m.tag_mask & BIT(tag_bit)))
+				return NULL;
+
+			slot = leaf_find_slot(&curr->l, index);
+
+			if (slot < curr->l.meta.num_pivots && index == curr->l.pivot[slot])
+				return curr->l.slot[slot];
+			return NULL;
+		}
+	}
+
+	curr_idx = bt->root_idx;
+	curr = bonsai_node_at(bt, curr_idx);
+	if (!curr)
+		return NULL;
+
+	while (curr->m.node_type == BONSAI_TYPE_BRANCH_8 ||
+	       curr->m.node_type == BONSAI_TYPE_BRANCH_16) {
+		int slot;
+
+		if (tag_bit && curr->m.tag_mask && !(curr->m.tag_mask & BIT(tag_bit)))
+			return NULL;
+
+		if (curr->m.node_type == BONSAI_TYPE_BRANCH_8) {
+			slot = branch_8_find_child(&curr->b8, index);
+			curr_idx = curr->b8.child_idx[slot];
+		} else {
+			slot = branch_16_find_child(&curr->b16, index);
+			curr_idx = curr->b16.child_idx[slot];
+		}
+
+		if (!curr_idx)
+			return NULL;
+		curr = bonsai_node_at(bt, curr_idx);
+		if (!curr)
+			return NULL;
+	}
+
+	if (curr->m.node_type == BONSAI_TYPE_LEAF) {
+		int slot;
+
+		if (tag_bit && curr->m.tag_mask && !(curr->m.tag_mask & BIT(tag_bit)))
+			return NULL;
+
+		slot = leaf_find_slot(&curr->l, index);
+
+		if (slot < curr->l.meta.num_pivots && index == curr->l.pivot[slot])
+			return curr->l.slot[slot];
+	}
+
+	return NULL;
+}
+EXPORT_SYMBOL_GPL(bonsai_find);
+
 int bonsai_invalidate(struct bonsai_tree *bt, unsigned long index)
 {
 	union bonsai_node *curr;
