@@ -15,6 +15,23 @@
 
 #include <asm/sections.h>
 #include <linux/uaccess.h>
+#include <linux/bonsai_tree.h>
+#include <linux/jump_label.h>
+#include <linux/debugfs.h>
+
+#ifndef ARCH_HAS_RELATIVE_EXTABLE
+#define ex_to_insn(x)	((x)->insn)
+#else
+static inline unsigned long ex_to_insn(const struct exception_table_entry *x)
+{
+	return (unsigned long)&x->insn + x->insn;
+}
+#endif
+
+DEFINE_STATIC_KEY_TRUE(extable_use_bonsai);
+EXPORT_SYMBOL_GPL(extable_use_bonsai);
+
+static struct bonsai_tree main_extable_tree = BONSAI_TREE_INIT;
 
 /*
  * mutex protecting text section modification (dynamic code patching).
@@ -42,10 +59,92 @@ void __init sort_main_extable(void)
 	}
 }
 
+static int __init main_extable_bonsai_init(void)
+{
+	const struct exception_table_entry *e;
+	size_t count = __stop___ex_table - __start___ex_table;
+	int ret;
+
+	if (!count)
+		return 0;
+
+	bonsai_init_hint(&main_extable_tree, count, GFP_KERNEL);
+
+	for (e = __start___ex_table; e < __stop___ex_table; e++) {
+		ret = bonsai_store(&main_extable_tree, ex_to_insn(e), (void *)e, GFP_KERNEL);
+		if (ret) {
+			pr_warn("extable: bonsai ingestion failed (%d), falling back to bsearch\n", ret);
+			bonsai_destroy(&main_extable_tree);
+			return ret;
+		}
+	}
+
+	bonsai_seal(&main_extable_tree);
+	pr_info("extable: indexed %zu core entries in Bonsai Tree (height %u, %u nodes)\n",
+		count, main_extable_tree.height, main_extable_tree.node_count);
+	return 0;
+}
+core_initcall(main_extable_bonsai_init);
+
+#if IS_ENABLED(CONFIG_TEST_BONSAI_TREE)
+int extable_export_bonsai_tree(struct bonsai_tree **bt,
+			       const struct exception_table_entry **start,
+			       size_t *count)
+{
+	if (!main_extable_tree.root_idx)
+		return -ENOENT;
+	if (bt)
+		*bt = &main_extable_tree;
+	if (start)
+		*start = __start___ex_table;
+	if (count)
+		*count = __stop___ex_table - __start___ex_table;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(extable_export_bonsai_tree);
+#endif
+
+#ifdef CONFIG_DEBUG_FS
+static int extable_debugfs_get(void *data, u64 *val)
+{
+	*val = static_branch_likely(&extable_use_bonsai);
+	return 0;
+}
+
+static int extable_debugfs_set(void *data, u64 val)
+{
+	if (val)
+		static_branch_enable(&extable_use_bonsai);
+	else
+		static_branch_disable(&extable_use_bonsai);
+	return 0;
+}
+
+DEFINE_DEBUGFS_ATTRIBUTE(extable_use_bonsai_fops,
+			 extable_debugfs_get,
+			 extable_debugfs_set,
+			 "%llu\n");
+
+static int __init extable_debugfs_init(void)
+{
+	struct dentry *dir = debugfs_create_dir("extable", NULL);
+
+	if (dir)
+		debugfs_create_file("use_bonsai", 0644, dir, NULL,
+				    &extable_use_bonsai_fops);
+	return 0;
+}
+late_initcall(extable_debugfs_init);
+#endif
+
 /* Given an address, look for it in the kernel exception table */
 const
 struct exception_table_entry *search_kernel_exception_table(unsigned long addr)
 {
+	if (static_branch_likely(&extable_use_bonsai) &&
+	    likely(main_extable_tree.root_idx))
+		return bonsai_find(&main_extable_tree, addr);
+
 	return search_extable(__start___ex_table,
 			      __stop___ex_table - __start___ex_table, addr);
 }

@@ -23,26 +23,14 @@
 #include <linux/dynamic_debug.h>
 #include <linux/debugfs.h>
 #include <linux/seq_file.h>
+#include <linux/extable.h>
+#include <linux/uaccess.h>
 
 static bool do_stress = true;
-module_param(do_stress, bool, 0444);
-MODULE_PARM_DESC(do_stress, "Run stress and equivalence validation tests");
-
 static bool do_live = true;
-module_param(do_live, bool, 0444);
-MODULE_PARM_DESC(do_live, "Run validation against live built-in kernel callsites");
-
 static bool do_bench;
-module_param(do_bench, bool, 0444);
-MODULE_PARM_DESC(do_bench, "Run micro-benchmark and latency telemetry");
-
 static unsigned int max_scale = 16384;
-module_param(max_scale, uint, 0444);
-MODULE_PARM_DESC(max_scale, "Maximum scale (intervals) for stress/benchmark");
-
 static unsigned int num_lookups = 1000000;
-module_param(num_lookups, uint, 0444);
-MODULE_PARM_DESC(num_lookups, "Number of lookups per scale in benchmark");
 
 struct flat_interval {
 	unsigned long start;
@@ -210,9 +198,9 @@ static void benchmark_scale(unsigned int num_intervals)
 
 	flat_bytes = num_intervals * sizeof(struct flat_interval);
 
-	/* 0. Benchmark Bonsai & Maple Trees */
-	bench_bonsai(flat_table, rnd_keys, num_intervals, &bonsai_res);
+	/* 0. Benchmark Maple & Bonsai Trees */
 	bench_maple(flat_table, rnd_keys, num_intervals, &maple_res);
+	bench_bonsai(flat_table, rnd_keys, num_intervals, &bonsai_res);
 
 	/* 1. Sequential Bsearch Lookup */
 	t0 = ktime_get();
@@ -239,21 +227,21 @@ static void benchmark_scale(unsigned int num_intervals)
 
 		pr_info("=== Benchmark N = %5u intervals (%u lookups) ===\n",
 			num_intervals, num_lookups);
-		pr_info("  Memory   : Flat=%zu B | Bonsai=%zu B (nodes=%u, h=%u) | Maple=~%zu B\n",
-			flat_bytes, bonsai_res.bytes, bonsai_res.node_count,
-			bonsai_res.height, maple_res.bytes);
-		pr_info("  Build    : Bonsai=%llu us | Maple=%llu us\n",
-			bonsai_res.build_ns / 1000, maple_res.build_ns / 1000);
-		pr_info("  Teardown : Bonsai=%llu ns | Maple=%llu ns\n",
-			bonsai_res.teardown_ns, maple_res.teardown_ns);
-		pr_info("  Seq Look : BSearch=%llu ns/op | Bonsai=%llu ns/op | Maple=%llu ns/op\n",
+		pr_info("  Memory   : Flat=%zu B | Maple=~%zu B | Bonsai=%zu B (nodes=%u, h=%u)\n",
+			flat_bytes, maple_res.bytes, bonsai_res.bytes,
+			bonsai_res.node_count, bonsai_res.height);
+		pr_info("  Build    : Maple=%llu us | Bonsai=%llu us\n",
+			maple_res.build_ns / 1000, bonsai_res.build_ns / 1000);
+		pr_info("  Teardown : Maple=%llu ns | Bonsai=%llu ns\n",
+			maple_res.teardown_ns, bonsai_res.teardown_ns);
+		pr_info("  Seq Look : BSearch=%llu ns/op | Maple=%llu ns/op | Bonsai=%llu ns/op\n",
 			bsearch_seq_ns / lookups,
-			bonsai_res.seq_ns / lookups,
-			maple_res.seq_ns / lookups);
-		pr_info("  Rnd Look : BSearch=%llu ns/op | Bonsai=%llu ns/op | Maple=%llu ns/op\n",
+			maple_res.seq_ns / lookups,
+			bonsai_res.seq_ns / lookups);
+		pr_info("  Rnd Look : BSearch=%llu ns/op | Maple=%llu ns/op | Bonsai=%llu ns/op\n",
 			bsearch_rnd_ns / lookups,
-			bonsai_res.rnd_ns / lookups,
-			maple_res.rnd_ns / lookups);
+			maple_res.rnd_ns / lookups,
+			bonsai_res.rnd_ns / lookups);
 	}
 
 	kfree(flat_table);
@@ -734,7 +722,7 @@ static int test_bonsai_maple_bridge(void)
 	return 0;
 }
 
-static int test_bonsai_live_builtin(void)
+static int test_bonsai_live_dyndbg(void)
 {
 	struct bonsai_tree bt_live, bt_repot;
 	struct maple_tree mt_live;
@@ -748,18 +736,18 @@ static int test_bonsai_live_builtin(void)
 
 	ret = ddebug_export_builtin_site_map(&bt_live, &mt_live, &start_descs, &num_descs);
 	if (ret || !bt_live.root_idx || !start_descs || !num_descs) {
-		pr_info("live builtin test: built-in sites not available or empty (ret=%d)\n", ret);
+		pr_info("live dyndbg sites test: dyndbg sites not available or empty (ret=%d)\n", ret);
 		bonsai_destroy(&bt_live);
 		mtree_destroy(&mt_live);
 		return 0;
 	}
 
-	pr_info("live builtin test: testing against %zu descriptors (tree nodes=%u, height=%u)\n",
+	pr_info("live dyndbg sites test: testing against %zu descriptors (tree nodes=%u, height=%u)\n",
 		num_descs, bt_live.node_count, bt_live.height);
 
 	ret = maple_to_bonsai(&mt_live, &bt_repot, GFP_KERNEL);
 	if (ret) {
-		pr_err("live builtin test: maple_to_bonsai failed (%d)\n", ret);
+		pr_err("live dyndbg sites test: maple_to_bonsai failed (%d)\n", ret);
 		errs++;
 	}
 
@@ -785,19 +773,19 @@ static int test_bonsai_live_builtin(void)
 
 		if (b_mod != m_mod || b_mod != r_mod || !b_mod) {
 			if (errs < 5)
-				pr_err("live test: mod mismatch at desc %zu: b=%p m=%p r=%p\n",
+				pr_err("live dyndbg test: mod mismatch at desc %zu: b=%p m=%p r=%p\n",
 				       i, b_mod, m_mod, r_mod);
 			errs++;
 		}
 		if (b_file != m_file || b_file != r_file || !b_file) {
 			if (errs < 5)
-				pr_err("live test: file mismatch at desc %zu: b=%p m=%p r=%p\n",
+				pr_err("live dyndbg test: file mismatch at desc %zu: b=%p m=%p r=%p\n",
 				       i, b_file, m_file, r_file);
 			errs++;
 		}
 		if (b_func != m_func || b_func != r_func || !b_func) {
 			if (errs < 5)
-				pr_err("live test: func mismatch at desc %zu: b=%p m=%p r=%p\n",
+				pr_err("live dyndbg test: func mismatch at desc %zu: b=%p m=%p r=%p\n",
 				       i, b_func, m_func, r_func);
 			errs++;
 		}
@@ -808,12 +796,209 @@ static int test_bonsai_live_builtin(void)
 	mtree_destroy(&mt_live);
 
 	if (errs) {
-		pr_err("live builtin test: FAIL (%d errors over %zu descs)\n", errs, num_descs);
+		pr_err("live dyndbg sites test: FAIL (%d errors over %zu descs)\n", errs, num_descs);
 		return -EINVAL;
 	}
 
-	pr_info("live builtin test (%zu descs): PASS\n", num_descs);
+	pr_info("live dyndbg sites test (%zu descs): PASS\n", num_descs);
 	return 0;
+}
+
+#ifndef ARCH_HAS_RELATIVE_EXTABLE
+#define ex_to_insn_test(x)	((x)->insn)
+#else
+static inline unsigned long ex_to_insn_test(const struct exception_table_entry *x)
+{
+	return (unsigned long)&x->insn + x->insn;
+}
+#endif
+
+static int test_bonsai_live_extable(void)
+{
+	struct bonsai_tree *bt = NULL;
+	const struct exception_table_entry *start = NULL;
+	size_t count = 0, i, errs = 0;
+	int ret;
+
+	ret = extable_export_bonsai_tree(&bt, &start, &count);
+	if (ret || !bt || !bt->root_idx || !start || !count) {
+		pr_err("live extable test: tree not exported or empty (ret=%d)\n", ret);
+		return ret ? ret : -ENODATA;
+	}
+
+	for (i = 0; i < count; i++) {
+		const struct exception_table_entry *e = &start[i];
+		unsigned long insn = ex_to_insn_test(e);
+		const struct exception_table_entry *found_bt, *found_bs;
+
+		found_bt = bonsai_find(bt, insn);
+		found_bs = search_extable(start, count, insn);
+
+		if (found_bt != e || found_bs != e) {
+			if (errs < 5)
+				pr_err("extable match error slot %zu insn=0x%lx: exp=%p bt=%p bs=%p\n",
+				       i, insn, e, found_bt, found_bs);
+			errs++;
+		}
+	}
+
+	/* Negative probe: ensure non-existent instruction addresses return NULL */
+	for (i = 0; i < min_t(size_t, count, 200); i++) {
+		unsigned long bogus = ex_to_insn_test(&start[i]) ^ 0x1;
+		const struct exception_table_entry *found_bt, *found_bs;
+
+		found_bt = bonsai_find(bt, bogus);
+		found_bs = search_extable(start, count, bogus);
+
+		if (found_bt != found_bs) {
+			if (errs < 5)
+				pr_err("extable negative probe mismatch addr=0x%lx: bt=%p bs=%p\n",
+				       bogus, found_bt, found_bs);
+			errs++;
+		}
+	}
+
+	if (errs) {
+		pr_err("live extable test: FAIL (%zu errors over %zu entries)\n", errs, count);
+		return -EINVAL;
+	}
+
+	pr_info("live extable test (%zu entries, height %u, %u nodes): PASS\n",
+		count, bt->height, bt->node_count);
+	return 0;
+}
+
+static void bench_live_extable(unsigned int num_lookups_req)
+{
+	struct bonsai_tree *bt_live = NULL, bt_bench;
+	struct maple_tree mt_bench;
+	const struct exception_table_entry *start = NULL;
+	size_t count = 0, i;
+	ktime_t t0, t1;
+	u64 bt_build_ns, mt_build_ns;
+	u64 bs_seq_ns, bt_seq_ns, mt_seq_ns;
+	u64 bs_rnd_ns, bt_rnd_ns, mt_rnd_ns;
+	u64 bt_teardown_ns, mt_teardown_ns;
+	unsigned long *rnd_insns;
+	void *sink = NULL;
+	unsigned int lookups = num_lookups_req ? num_lookups_req : 1000000;
+	int ret;
+
+	ret = extable_export_bonsai_tree(&bt_live, &start, &count);
+	if (ret || !bt_live || !bt_live->root_idx || !start || !count)
+		return;
+
+	rnd_insns = kmalloc_array(1024, sizeof(*rnd_insns), GFP_KERNEL);
+	if (!rnd_insns)
+		return;
+
+	for (i = 0; i < 1024; i++) {
+		unsigned int idx = get_random_u32_below(count);
+		rnd_insns[i] = ex_to_insn_test(&start[idx]);
+	}
+
+	/* 0. Build Benchmark */
+	bonsai_init(&bt_bench);
+	t0 = ktime_get();
+	bonsai_init_hint(&bt_bench, count, GFP_KERNEL);
+	for (i = 0; i < count; i++)
+		bonsai_store(&bt_bench, ex_to_insn_test(&start[i]), (void *)&start[i], GFP_KERNEL);
+	bonsai_seal(&bt_bench);
+	t1 = ktime_get();
+	bt_build_ns = ktime_to_ns(ktime_sub(t1, t0));
+
+	mt_init_flags(&mt_bench, 0);
+	t0 = ktime_get();
+	for (i = 0; i < count; i++)
+		mtree_store_range(&mt_bench, ex_to_insn_test(&start[i]),
+				  ex_to_insn_test(&start[i]), (void *)&start[i], GFP_KERNEL);
+	t1 = ktime_get();
+	mt_build_ns = ktime_to_ns(ktime_sub(t1, t0));
+
+	/* 1. Sequential Lookup Benchmark */
+	t0 = ktime_get();
+	for (i = 0; i < lookups; i++) {
+		unsigned long insn = ex_to_insn_test(&start[i % count]);
+		sink = (void *)search_extable(start, count, insn);
+		OPTIMIZER_HIDE_VAR(sink);
+	}
+	t1 = ktime_get();
+	bs_seq_ns = ktime_to_ns(ktime_sub(t1, t0));
+
+	t0 = ktime_get();
+	for (i = 0; i < lookups; i++) {
+		unsigned long insn = ex_to_insn_test(&start[i % count]);
+		sink = bonsai_find(bt_live, insn);
+		OPTIMIZER_HIDE_VAR(sink);
+	}
+	t1 = ktime_get();
+	bt_seq_ns = ktime_to_ns(ktime_sub(t1, t0));
+
+	t0 = ktime_get();
+	for (i = 0; i < lookups; i++) {
+		unsigned long insn = ex_to_insn_test(&start[i % count]);
+		sink = mtree_load(&mt_bench, insn);
+		OPTIMIZER_HIDE_VAR(sink);
+	}
+	t1 = ktime_get();
+	mt_seq_ns = ktime_to_ns(ktime_sub(t1, t0));
+
+	/* 2. Random Lookup Benchmark */
+	t0 = ktime_get();
+	for (i = 0; i < lookups; i++) {
+		unsigned long insn = rnd_insns[i & 1023];
+		sink = (void *)search_extable(start, count, insn);
+		OPTIMIZER_HIDE_VAR(sink);
+	}
+	t1 = ktime_get();
+	bs_rnd_ns = ktime_to_ns(ktime_sub(t1, t0));
+
+	t0 = ktime_get();
+	for (i = 0; i < lookups; i++) {
+		unsigned long insn = rnd_insns[i & 1023];
+		sink = bonsai_find(bt_live, insn);
+		OPTIMIZER_HIDE_VAR(sink);
+	}
+	t1 = ktime_get();
+	bt_rnd_ns = ktime_to_ns(ktime_sub(t1, t0));
+
+	t0 = ktime_get();
+	for (i = 0; i < lookups; i++) {
+		unsigned long insn = rnd_insns[i & 1023];
+		sink = mtree_load(&mt_bench, insn);
+		OPTIMIZER_HIDE_VAR(sink);
+	}
+	t1 = ktime_get();
+	mt_rnd_ns = ktime_to_ns(ktime_sub(t1, t0));
+
+	/* 3. Teardown Benchmark */
+	t0 = ktime_get();
+	bonsai_destroy(&bt_bench);
+	t1 = ktime_get();
+	bt_teardown_ns = ktime_to_ns(ktime_sub(t1, t0));
+
+	t0 = ktime_get();
+	mtree_destroy(&mt_bench);
+	t1 = ktime_get();
+	mt_teardown_ns = ktime_to_ns(ktime_sub(t1, t0));
+
+	kfree(rnd_insns);
+
+	pr_info("=== Live Exception Table Benchmark (%zu entries, %u lookups) ===\n",
+		count, lookups);
+	pr_info("  Memory   : Flat=%zu B | Maple=~%zu B | Bonsai=%zu B (nodes=%u, h=%u)\n",
+		count * sizeof(struct exception_table_entry),
+		(count / 10 + 1) * 256,
+		(size_t)bt_live->node_count * BONSAI_NODE_SIZE,
+		bt_live->node_count, bt_live->height);
+	pr_info("  Build    : Maple=%llu us | Bonsai=%llu us\n",
+		mt_build_ns / 1000, bt_build_ns / 1000);
+	pr_info("  Teardown : Maple=%llu ns | Bonsai=%llu ns\n",
+		mt_teardown_ns, bt_teardown_ns);
+	pr_info("  Seq Look : BSearch=%llu ns/op | Maple=%llu ns/op | Bonsai=%llu ns/op\n",
+		bs_seq_ns / lookups, mt_seq_ns / lookups, bt_seq_ns / lookups);
+	pr_info("  Rnd Look : BSearch=%llu ns/op | Maple=%llu ns/op | Bonsai=%llu ns/op\n",
+		bs_rnd_ns / lookups, mt_rnd_ns / lookups, bt_rnd_ns / lookups);
 }
 
 static const unsigned int scale_steps[] = {
@@ -1103,10 +1288,118 @@ static const struct file_operations test_bench_all_fops = {
 	.write = test_bench_all_write,
 };
 
-static int __init test_bonsai_init(void)
+static int run_live_tests(void)
+{
+	int failures = 0;
+
+	if (test_bonsai_live_dyndbg())
+		failures++;
+	if (test_bonsai_live_extable())
+		failures++;
+	return failures;
+}
+
+static int run_stress_tests(void)
 {
 	unsigned int i;
 	int err, failures = 0;
+
+	pr_info("--- Running Bonsai vs Maple Stress & Equivalence Validation (max_scale=%u) ---\n",
+		max_scale);
+	for (i = 0; i < ARRAY_SIZE(scale_steps); i++) {
+		if (scale_steps[i] > max_scale)
+			break;
+		err = test_bonsai_maple_stress_equivalence(scale_steps[i]);
+		if (err)
+			failures++;
+	}
+	return failures;
+}
+
+static void run_benchmarks(void)
+{
+	unsigned int i;
+
+	pr_info("--- Running Micro-Benchmark & Latency Telemetry (max_scale=%u, num_lookups=%u) ---\n",
+		max_scale, num_lookups);
+	bench_live_extable(num_lookups);
+	for (i = 0; i < ARRAY_SIZE(scale_steps); i++) {
+		if (scale_steps[i] > max_scale)
+			break;
+		benchmark_scale(scale_steps[i]);
+	}
+	pr_info("Benchmark complete.\n");
+}
+
+static int param_set_bench(const char *val, const struct kernel_param *kp)
+{
+	bool nval;
+	int ret = kstrtobool(val, &nval);
+
+	if (ret)
+		return ret;
+	do_bench = nval;
+	if (nval)
+		run_benchmarks();
+	return 0;
+}
+
+static const struct kernel_param_ops param_ops_bench = {
+	.set = param_set_bench,
+	.get = param_get_bool,
+};
+module_param_cb(do_bench, &param_ops_bench, &do_bench, 0644);
+MODULE_PARM_DESC(do_bench, "Run micro-benchmark and latency telemetry on demand (write 1 to trigger)");
+
+static int param_set_stress(const char *val, const struct kernel_param *kp)
+{
+	bool nval;
+	int ret = kstrtobool(val, &nval);
+
+	if (ret)
+		return ret;
+	do_stress = nval;
+	if (nval)
+		run_stress_tests();
+	return 0;
+}
+
+static const struct kernel_param_ops param_ops_stress = {
+	.set = param_set_stress,
+	.get = param_get_bool,
+};
+module_param_cb(do_stress, &param_ops_stress, &do_stress, 0644);
+MODULE_PARM_DESC(do_stress, "Run stress and equivalence validation tests on demand (write 1 to trigger)");
+
+static int param_set_live(const char *val, const struct kernel_param *kp)
+{
+	bool nval;
+	int ret = kstrtobool(val, &nval);
+
+	if (ret)
+		return ret;
+	do_live = nval;
+	if (nval)
+		run_live_tests();
+	return 0;
+}
+
+static const struct kernel_param_ops param_ops_live = {
+	.set = param_set_live,
+	.get = param_get_bool,
+};
+module_param_cb(do_live, &param_ops_live, &do_live, 0644);
+MODULE_PARM_DESC(do_live, "Run live built-in and extable verification tests on demand (write 1 to trigger)");
+
+module_param(max_scale, uint, 0644);
+MODULE_PARM_DESC(max_scale, "Maximum scale (intervals) for stress/benchmark");
+
+module_param(num_lookups, uint, 0644);
+MODULE_PARM_DESC(num_lookups, "Number of lookups per scale in benchmark");
+
+static int __init test_bonsai_init(void)
+{
+	int failures = 0;
 
 	pr_info("Starting Bonsai Tree test harness (do_stress=%d, do_live=%d, do_bench=%d, max_scale=%u, num_lookups=%u)\n",
 		do_stress, do_live, do_bench, max_scale, num_lookups);
@@ -1123,31 +1416,14 @@ static int __init test_bonsai_init(void)
 	if (test_bonsai_maple_bridge())
 		failures++;
 
-	if (do_live) {
-		if (test_bonsai_live_builtin())
-			failures++;
-	}
+	if (do_live)
+		failures += run_live_tests();
 
-	if (do_stress) {
-		pr_info("--- Running Bonsai vs Maple Stress & Equivalence Validation ---\n");
-		for (i = 0; i < ARRAY_SIZE(scale_steps); i++) {
-			if (scale_steps[i] > max_scale)
-				break;
-			err = test_bonsai_maple_stress_equivalence(scale_steps[i]);
-			if (err)
-				failures++;
-		}
-	}
+	if (do_stress)
+		failures += run_stress_tests();
 
-	if (do_bench) {
-		pr_info("--- Running Micro-Benchmark & Latency Telemetry ---\n");
-		for (i = 0; i < ARRAY_SIZE(scale_steps); i++) {
-			if (scale_steps[i] > max_scale)
-				break;
-			benchmark_scale(scale_steps[i]);
-		}
-		pr_info("Benchmark complete.\n");
-	}
+	if (do_bench)
+		run_benchmarks();
 
 	if (debugfs_initialized()) {
 		struct dentry *parent = debugfs_lookup("dynamic_debug", NULL);

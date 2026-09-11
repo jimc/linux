@@ -43,4 +43,19 @@ search_bpf_extables(unsigned long addr)
 }
 #endif
 
+struct bonsai_tree;
+
+#if IS_ENABLED(CONFIG_TEST_BONSAI_TREE)
+int extable_export_bonsai_tree(struct bonsai_tree **bt,
+			       const struct exception_table_entry **start,
+			       size_t *count);
+#else
+static inline int extable_export_bonsai_tree(struct bonsai_tree **bt,
+					     const struct exception_table_entry **start,
+					     size_t *count)
+{
+	return -ENODEV;
+}
+#endif
+
 #endif /* _LINUX_EXTABLE_H */
