@@ -33,6 +33,14 @@ static bool do_bench;
 static unsigned int max_scale = 16384;
 static unsigned int num_lookups = 1000000;
 
+DEFINE_STATIC_KEY_FALSE(test_bonsai_key);
+
+static noinline void test_bonsai_dummy_branch(void)
+{
+	if (static_branch_unlikely(&test_bonsai_key))
+		pr_debug("dummy branch taken\n");
+}
+
 struct flat_interval {
 	unsigned long start;
 	unsigned long end;
@@ -1009,6 +1017,8 @@ static int test_bonsai_live_jump_label(void)
 	size_t count = 0, i, errs = 0;
 	int ret;
 
+	test_bonsai_dummy_branch();
+
 	ret = jump_label_export_bonsai_tree(&bt, &start, &count);
 	if (ret || !bt || !bt->root_idx || !start || !count) {
 		pr_err("live jump_label test: tree not exported or empty (ret=%d)\n", ret);
@@ -1081,6 +1091,38 @@ static int test_bonsai_live_jump_label(void)
 			errs++;
 		}
 	}
+
+#if defined(CONFIG_MODULES) && defined(MODULE)
+	if (THIS_MODULE->num_jump_entries) {
+		struct jump_entry *me = THIS_MODULE->jump_entries;
+		size_t mcount = THIS_MODULE->num_jump_entries;
+		struct bonsai_tree *mbt = &THIS_MODULE->jump_tree;
+
+		if (!mbt->root_idx) {
+			pr_err("live jump_label module test: THIS_MODULE tree empty\n");
+			errs++;
+		} else {
+			for (i = 0; i < mcount; i++) {
+				unsigned long code = jump_entry_code(&me[i]);
+				struct jump_entry *found = bonsai_lookup(mbt, code);
+				int res;
+
+				if (found != &me[i]) {
+					pr_err("module jump_label match error slot %zu code=0x%lx\n", i, code);
+					errs++;
+				}
+
+				res = jump_label_text_reserved((void *)code, (void *)code);
+				if (res != 1) {
+					pr_err("module jump_label text_reserved failed (res=%d) at 0x%lx\n",
+					       res, code);
+					errs++;
+				}
+			}
+			pr_info("live module jump_label test (%zu entries): PASS\n", mcount);
+		}
+	}
+#endif
 
 	if (errs) {
 		pr_err("live jump_label test: FAIL (%zu errors over %zu entries)\n", errs, count);

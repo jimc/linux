@@ -695,7 +695,7 @@ static void static_key_set_mod(struct static_key *key,
 static int __jump_label_mod_text_reserved(void *start, void *end)
 {
 	struct module *mod;
-	int ret;
+	int ret = 0;
 
 	scoped_guard(rcu) {
 		mod = __module_text_address((unsigned long)start);
@@ -706,9 +706,29 @@ static int __jump_label_mod_text_reserved(void *start, void *end)
 	if (!mod)
 		return 0;
 
-	ret = __jump_label_text_reserved(mod->jump_entries,
-				mod->jump_entries + mod->num_jump_entries,
-				start, end, mod->state == MODULE_STATE_COMING);
+	if (likely(mod->jump_tree.root_idx)) {
+		bool init = mod->state == MODULE_STATE_COMING;
+		unsigned long s = (unsigned long)start;
+		unsigned long e = (unsigned long)end;
+		struct jump_entry *entry;
+
+		entry = bonsai_lookup(&mod->jump_tree, s);
+		if (entry && (init || !jump_entry_is_init(entry))) {
+			if (addr_conflict(entry, start, end))
+				ret = 1;
+		}
+		if (!ret && s != e) {
+			entry = bonsai_lookup(&mod->jump_tree, e);
+			if (entry && (init || !jump_entry_is_init(entry))) {
+				if (addr_conflict(entry, start, end))
+					ret = 1;
+			}
+		}
+	} else {
+		ret = __jump_label_text_reserved(mod->jump_entries,
+					mod->jump_entries + mod->num_jump_entries,
+					start, end, mod->state == MODULE_STATE_COMING);
+	}
 
 	module_put(mod);
 
@@ -753,6 +773,23 @@ static int jump_label_add_module(struct module *mod)
 		return 0;
 
 	jump_label_sort_entries(iter_start, iter_stop);
+
+	bonsai_init_hint(&mod->jump_tree, mod->num_jump_entries, GFP_KERNEL);
+	for (iter = iter_start; iter < iter_stop; iter++) {
+		unsigned long s = jump_entry_code(iter);
+		unsigned long e = s + jump_entry_size(iter) - 1;
+		int r;
+
+		r = bonsai_store_range(&mod->jump_tree, s, e, (void *)iter, GFP_KERNEL);
+		if (r) {
+			pr_warn("%s: jump_label: bonsai ingestion failed (%d), using linear scan\n",
+				mod->name, r);
+			bonsai_destroy(&mod->jump_tree);
+			break;
+		}
+	}
+	if (mod->jump_tree.root_idx)
+		bonsai_seal(&mod->jump_tree);
 
 	for (iter = iter_start; iter < iter_stop; iter++) {
 		struct static_key *iterk;
@@ -819,6 +856,8 @@ static void jump_label_del_module(struct module *mod)
 	struct jump_entry *iter;
 	struct static_key *key = NULL;
 	struct static_key_mod *jlm, **prev;
+
+	bonsai_destroy(&mod->jump_tree);
 
 	for (iter = iter_start; iter < iter_stop; iter++) {
 		if (jump_entry_key(iter) == key)
