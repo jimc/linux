@@ -24,6 +24,7 @@
 #include <linux/debugfs.h>
 #include <linux/seq_file.h>
 #include <linux/extable.h>
+#include <linux/jump_label.h>
 #include <linux/uaccess.h>
 
 static bool do_stress = true;
@@ -1001,6 +1002,255 @@ static void bench_live_extable(unsigned int num_lookups_req)
 		bs_rnd_ns / lookups, mt_rnd_ns / lookups, bt_rnd_ns / lookups);
 }
 
+static int test_bonsai_live_jump_label(void)
+{
+	struct bonsai_tree *bt = NULL;
+	struct jump_entry *start = NULL;
+	size_t count = 0, i, errs = 0;
+	int ret;
+
+	ret = jump_label_export_bonsai_tree(&bt, &start, &count);
+	if (ret || !bt || !bt->root_idx || !start || !count) {
+		pr_err("live jump_label test: tree not exported or empty (ret=%d)\n", ret);
+		return ret ? ret : -ENODATA;
+	}
+
+	for (i = 0; i < count; i++) {
+		struct jump_entry *e = &start[i];
+		unsigned long code = jump_entry_code(e);
+		struct jump_entry *found_bt;
+
+		found_bt = bonsai_lookup(bt, code);
+		if (found_bt != e) {
+			if (errs < 5)
+				pr_err("jump_label match error slot %zu code=0x%lx: exp=%p bt=%p\n",
+				       i, code, e, found_bt);
+			errs++;
+		}
+	}
+
+	/* Mid-range lookup (skip init entries whose memory was freed after boot) */
+	for (i = 0; i < count; i++) {
+		struct jump_entry *e = &start[i];
+		unsigned long code = jump_entry_code(e);
+		struct jump_entry *found_bt;
+
+		if (!jump_entry_is_init(e)) {
+			int sz = jump_entry_size(e);
+
+			if (sz > 1) {
+				found_bt = bonsai_lookup(bt, code + 1);
+				if (found_bt != e) {
+					if (errs < 5)
+						pr_err("jump_label mid-range match error slot %zu code=0x%lx+1: exp=%p bt=%p\n",
+						       i, code, e, found_bt);
+					errs++;
+				}
+			}
+		}
+	}
+
+	/* Negative probe: compare bonsai-accelerated text_reserved against linear scan */
+	for (i = 0; i < min_t(size_t, count, 200); i++) {
+		unsigned long bogus;
+		int res_bt, res_lin = 0;
+		size_t j;
+
+		if (jump_entry_is_init(&start[i]))
+			continue;
+
+		bogus = jump_entry_code(&start[i]) - 1;
+		res_bt = jump_label_text_reserved((void *)bogus, (void *)bogus);
+
+		for (j = 0; j < count; j++) {
+			if (!jump_entry_is_init(&start[j])) {
+				unsigned long s = jump_entry_code(&start[j]);
+				int sz = jump_entry_size(&start[j]);
+
+				if (bogus >= s && bogus < s + sz) {
+					res_lin = 1;
+					break;
+				}
+			}
+		}
+
+		if (res_bt != res_lin) {
+			if (errs < 5)
+				pr_err("jump_label negative probe mismatch addr=0x%lx: bt=%d lin=%d\n",
+				       bogus, res_bt, res_lin);
+			errs++;
+		}
+	}
+
+	if (errs) {
+		pr_err("live jump_label test: FAIL (%zu errors over %zu entries)\n", errs, count);
+		return -EINVAL;
+	}
+
+	pr_info("live jump_label test (%zu entries, height %u, %u nodes): PASS\n",
+		count, bt->height, bt->node_count);
+	return 0;
+}
+
+static void bench_live_jump_label(unsigned int num_lookups_req)
+{
+	struct bonsai_tree *bt_live = NULL, bt_bench;
+	struct maple_tree mt_bench;
+	struct jump_entry *start = NULL;
+	size_t count = 0, i;
+	ktime_t t0, t1;
+	u64 bt_build_ns, mt_build_ns;
+	u64 lin_seq_ns, bt_seq_ns, mt_seq_ns;
+	u64 lin_rnd_ns, bt_rnd_ns, mt_rnd_ns;
+	u64 bt_teardown_ns, mt_teardown_ns;
+	unsigned long *rnd_codes;
+	void *sink = NULL;
+	unsigned int lookups = num_lookups_req ? num_lookups_req : 1000000;
+	unsigned int lin_lookups = min_t(unsigned int, lookups, 2000);
+	int ret;
+
+	ret = jump_label_export_bonsai_tree(&bt_live, &start, &count);
+	if (ret || !bt_live || !bt_live->root_idx || !start || !count)
+		return;
+
+	rnd_codes = kmalloc_array(1024, sizeof(*rnd_codes), GFP_KERNEL);
+	if (!rnd_codes)
+		return;
+
+	for (i = 0; i < 1024; i++) {
+		unsigned int idx = get_random_u32_below(count);
+		rnd_codes[i] = jump_entry_code(&start[idx]);
+	}
+
+	/* 0. Build Benchmark */
+	bonsai_init(&bt_bench);
+	t0 = ktime_get();
+	bonsai_init_hint(&bt_bench, count, GFP_KERNEL);
+	for (i = 0; i < count; i++) {
+		unsigned long s = jump_entry_code(&start[i]);
+		int sz = jump_entry_is_init(&start[i]) ? 5 : jump_entry_size(&start[i]);
+		unsigned long e = s + sz - 1;
+		bonsai_store_range(&bt_bench, s, e, (void *)&start[i], GFP_KERNEL);
+	}
+	bonsai_seal(&bt_bench);
+	t1 = ktime_get();
+	bt_build_ns = ktime_to_ns(ktime_sub(t1, t0));
+
+	mt_init_flags(&mt_bench, 0);
+	t0 = ktime_get();
+	for (i = 0; i < count; i++) {
+		unsigned long s = jump_entry_code(&start[i]);
+		int sz = jump_entry_is_init(&start[i]) ? 5 : jump_entry_size(&start[i]);
+		unsigned long e = s + sz - 1;
+		mtree_store_range(&mt_bench, s, e, (void *)&start[i], GFP_KERNEL);
+	}
+	t1 = ktime_get();
+	mt_build_ns = ktime_to_ns(ktime_sub(t1, t0));
+
+	/* 1. Sequential Lookup Benchmark */
+	t0 = ktime_get();
+	for (i = 0; i < lin_lookups; i++) {
+		unsigned long code = jump_entry_code(&start[i % count]);
+		size_t j;
+		for (j = 0; j < count; j++) {
+			unsigned long s = jump_entry_code(&start[j]);
+			int sz = jump_entry_is_init(&start[j]) ? 5 : jump_entry_size(&start[j]);
+			unsigned long e = s + sz;
+			if (code >= s && code < e) {
+				sink = &start[j];
+				break;
+			}
+		}
+		OPTIMIZER_HIDE_VAR(sink);
+	}
+	t1 = ktime_get();
+	lin_seq_ns = ktime_to_ns(ktime_sub(t1, t0));
+
+	t0 = ktime_get();
+	for (i = 0; i < lookups; i++) {
+		unsigned long code = jump_entry_code(&start[i % count]);
+		sink = bonsai_lookup(bt_live, code);
+		OPTIMIZER_HIDE_VAR(sink);
+	}
+	t1 = ktime_get();
+	bt_seq_ns = ktime_to_ns(ktime_sub(t1, t0));
+
+	t0 = ktime_get();
+	for (i = 0; i < lookups; i++) {
+		unsigned long code = jump_entry_code(&start[i % count]);
+		sink = mtree_load(&mt_bench, code);
+		OPTIMIZER_HIDE_VAR(sink);
+	}
+	t1 = ktime_get();
+	mt_seq_ns = ktime_to_ns(ktime_sub(t1, t0));
+
+	/* 2. Random Lookup Benchmark */
+	t0 = ktime_get();
+	for (i = 0; i < lin_lookups; i++) {
+		unsigned long code = rnd_codes[i & 1023];
+		size_t j;
+		for (j = 0; j < count; j++) {
+			unsigned long s = jump_entry_code(&start[j]);
+			int sz = jump_entry_is_init(&start[j]) ? 5 : jump_entry_size(&start[j]);
+			unsigned long e = s + sz;
+			if (code >= s && code < e) {
+				sink = &start[j];
+				break;
+			}
+		}
+		OPTIMIZER_HIDE_VAR(sink);
+	}
+	t1 = ktime_get();
+	lin_rnd_ns = ktime_to_ns(ktime_sub(t1, t0));
+
+	t0 = ktime_get();
+	for (i = 0; i < lookups; i++) {
+		unsigned long code = rnd_codes[i & 1023];
+		sink = bonsai_lookup(bt_live, code);
+		OPTIMIZER_HIDE_VAR(sink);
+	}
+	t1 = ktime_get();
+	bt_rnd_ns = ktime_to_ns(ktime_sub(t1, t0));
+
+	t0 = ktime_get();
+	for (i = 0; i < lookups; i++) {
+		unsigned long code = rnd_codes[i & 1023];
+		sink = mtree_load(&mt_bench, code);
+		OPTIMIZER_HIDE_VAR(sink);
+	}
+	t1 = ktime_get();
+	mt_rnd_ns = ktime_to_ns(ktime_sub(t1, t0));
+
+	/* 3. Teardown Benchmark */
+	t0 = ktime_get();
+	bonsai_destroy(&bt_bench);
+	t1 = ktime_get();
+	bt_teardown_ns = ktime_to_ns(ktime_sub(t1, t0));
+
+	t0 = ktime_get();
+	mtree_destroy(&mt_bench);
+	t1 = ktime_get();
+	mt_teardown_ns = ktime_to_ns(ktime_sub(t1, t0));
+
+	kfree(rnd_codes);
+
+	pr_info("=== Live Jump Label Benchmark (%zu entries, %u lookups) ===\n",
+		count, lookups);
+	pr_info("  Memory   : Flat=%zu B | Maple=~%zu B | Bonsai=%zu B (nodes=%u, h=%u)\n",
+		count * sizeof(struct jump_entry),
+		(count / 10 + 1) * 256,
+		(size_t)bt_live->node_count * BONSAI_NODE_SIZE,
+		bt_live->node_count, bt_live->height);
+	pr_info("  Build    : Maple=%llu us | Bonsai=%llu us\n",
+		mt_build_ns / 1000, bt_build_ns / 1000);
+	pr_info("  Teardown : Maple=%llu ns | Bonsai=%llu ns\n",
+		mt_teardown_ns, bt_teardown_ns);
+	pr_info("  Seq Look : Linear=%llu ns/op | Maple=%llu ns/op | Bonsai=%llu ns/op\n",
+		lin_seq_ns / lin_lookups, mt_seq_ns / lookups, bt_seq_ns / lookups);
+	pr_info("  Rnd Look : Linear=%llu ns/op | Maple=%llu ns/op | Bonsai=%llu ns/op\n",
+		lin_rnd_ns / lin_lookups, mt_rnd_ns / lookups, bt_rnd_ns / lookups);
+}
+
 static const unsigned int scale_steps[] = {
 	10, 50, 250, 1000, 4000, 8192, 16384
 };
@@ -1296,6 +1546,8 @@ static int run_live_tests(void)
 		failures++;
 	if (test_bonsai_live_extable())
 		failures++;
+	if (test_bonsai_live_jump_label())
+		failures++;
 	return failures;
 }
 
@@ -1323,6 +1575,7 @@ static void run_benchmarks(void)
 	pr_info("--- Running Micro-Benchmark & Latency Telemetry (max_scale=%u, num_lookups=%u) ---\n",
 		max_scale, num_lookups);
 	bench_live_extable(num_lookups);
+	bench_live_jump_label(num_lookups);
 	for (i = 0; i < ARRAY_SIZE(scale_steps); i++) {
 		if (scale_steps[i] > max_scale)
 			break;

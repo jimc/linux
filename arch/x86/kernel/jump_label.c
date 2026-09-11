@@ -26,6 +26,7 @@ int arch_jump_entry_size(struct jump_entry *entry)
 
 	return insn.length;
 }
+EXPORT_SYMBOL_GPL(arch_jump_entry_size);
 
 struct jump_label_patch {
 	const void *code;

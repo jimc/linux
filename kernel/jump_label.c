@@ -18,6 +18,9 @@
 #include <linux/bug.h>
 #include <linux/cpu.h>
 #include <asm/sections.h>
+#include <linux/bonsai_tree.h>
+
+static struct bonsai_tree main_jump_tree = BONSAI_TREE_INIT;
 
 /* mutex to protect coming/going of the jump_label table */
 static DEFINE_MUTEX(jump_label_mutex);
@@ -598,6 +601,56 @@ void jump_label_init_ro(void)
 	cpus_read_unlock();
 }
 
+static int __init jump_label_bonsai_init(void)
+{
+	struct jump_entry *iter_start = __start___jump_table;
+	struct jump_entry *iter_stop = __stop___jump_table;
+	struct jump_entry *iter;
+	size_t count = iter_stop - iter_start;
+	int ret;
+
+	if (!count)
+		return 0;
+
+	bonsai_init_hint(&main_jump_tree, count, GFP_KERNEL);
+
+	for (iter = iter_start; iter < iter_stop; iter++) {
+		unsigned long s = jump_entry_code(iter);
+		unsigned long e = s + jump_entry_size(iter) - 1;
+
+		ret = bonsai_store_range(&main_jump_tree, s, e, (void *)iter, GFP_KERNEL);
+		if (ret) {
+			pr_warn("jump_label: bonsai ingestion failed (%d), using linear scan\n", ret);
+			bonsai_destroy(&main_jump_tree);
+			return ret;
+		}
+	}
+
+	bonsai_seal(&main_jump_tree);
+	pr_info("jump_label: indexed %zu core entries in Bonsai Tree (height %u, %u nodes)\n",
+		count, main_jump_tree.height, main_jump_tree.node_count);
+	return 0;
+}
+core_initcall(jump_label_bonsai_init);
+
+#if IS_ENABLED(CONFIG_TEST_BONSAI_TREE)
+int jump_label_export_bonsai_tree(struct bonsai_tree **bt,
+				  struct jump_entry **start,
+				  size_t *count)
+{
+	if (!main_jump_tree.root_idx)
+		return -ENOENT;
+	if (bt)
+		*bt = &main_jump_tree;
+	if (start)
+		*start = __start___jump_table;
+	if (count)
+		*count = __stop___jump_table - __start___jump_table;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(jump_label_export_bonsai_tree);
+#endif
+
 #ifdef CONFIG_MODULES
 
 enum jump_label_type jump_label_init_type(struct jump_entry *entry)
@@ -871,17 +924,38 @@ early_initcall(jump_label_init_module);
 int jump_label_text_reserved(void *start, void *end)
 {
 	bool init = system_state < SYSTEM_RUNNING;
-	int ret = __jump_label_text_reserved(__start___jump_table,
-			__stop___jump_table, start, end, init);
+	int ret = 0;
 
-	if (ret)
-		return ret;
+	if (likely(main_jump_tree.root_idx)) {
+		unsigned long s = (unsigned long)start;
+		unsigned long e = (unsigned long)end;
+		struct jump_entry *entry;
+
+		entry = bonsai_lookup(&main_jump_tree, s);
+		if (entry && (init || !jump_entry_is_init(entry))) {
+			if (addr_conflict(entry, start, end))
+				return 1;
+		}
+		if (s != e) {
+			entry = bonsai_lookup(&main_jump_tree, e);
+			if (entry && (init || !jump_entry_is_init(entry))) {
+				if (addr_conflict(entry, start, end))
+					return 1;
+			}
+		}
+	} else {
+		ret = __jump_label_text_reserved(__start___jump_table,
+				__stop___jump_table, start, end, init);
+		if (ret)
+			return ret;
+	}
 
 #ifdef CONFIG_MODULES
 	ret = __jump_label_mod_text_reserved(start, end);
 #endif
 	return ret;
 }
+EXPORT_SYMBOL_GPL(jump_label_text_reserved);
 
 static void jump_label_update(struct static_key *key)
 {

@@ -231,6 +231,21 @@ extern void static_key_enable_cpuslocked(struct static_key *key);
 extern void static_key_disable_cpuslocked(struct static_key *key);
 extern enum jump_label_type jump_label_init_type(struct jump_entry *entry);
 
+struct bonsai_tree;
+
+#if IS_ENABLED(CONFIG_TEST_BONSAI_TREE)
+int jump_label_export_bonsai_tree(struct bonsai_tree **bt,
+				  struct jump_entry **start,
+				  size_t *count);
+#else
+static inline int jump_label_export_bonsai_tree(struct bonsai_tree **bt,
+						struct jump_entry **start,
+						size_t *count)
+{
+	return -ENODEV;
+}
+#endif
+
 #define STATIC_KEY_INIT_TRUE					\
 	{ .enabled = ATOMIC_INIT(1),				\
 	  .type = JUMP_TYPE_TRUE }
