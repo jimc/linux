@@ -12,6 +12,8 @@
 #include <linux/slab.h>
 #include <linux/export.h>
 
+int bonsai_repot_to_u16(struct bonsai_tree *bt, gfp_t gfp);
+
 static union bonsai_node *bonsai_alloc_node(struct bonsai_tree *bt,
 					    enum bonsai_node_type type,
 					    gfp_t gfp)
@@ -20,6 +22,15 @@ static union bonsai_node *bonsai_alloc_node(struct bonsai_tree *bt,
 	unsigned int slab, offset;
 
 	/* Slab 0 dynamic geometric doubling (1 -> 2 -> 4 -> 8 -> 16 nodes = 4 KiB) */
+	if (bt->node_count < bt->slab0_cap_nodes) {
+		node = (union bonsai_node *)((char *)bt->node_slabs[0] +
+					     bt->node_count * BONSAI_NODE_SIZE);
+		memset(node, 0, sizeof(*node));
+		node->m.node_type = type;
+		bt->node_count++;
+		return node;
+	}
+
 	if (bt->node_count < BONSAI_NODES_PER_SLAB) {
 		if (bt->node_count == 0) {
 			bt->node_slabs[0] = kmalloc(BONSAI_NODE_SIZE, gfp);
@@ -59,8 +70,6 @@ static union bonsai_node *bonsai_alloc_node(struct bonsai_tree *bt,
 		if (!bt->node_slabs[slab])
 			return NULL;
 		bt->num_node_slabs = slab + 1;
-		if (bt->num_node_slabs > 4)
-			bt->is_u16 = true;
 	}
 
 	node = (union bonsai_node *)((char *)bt->node_slabs[slab] + offset * BONSAI_NODE_SIZE);
@@ -107,7 +116,7 @@ EXPORT_SYMBOL_GPL(bonsai_init);
 
 void bonsai_init_hint(struct bonsai_tree *bt, unsigned int item_count_hint, gfp_t gfp)
 {
-	unsigned int approx_nodes, cap;
+	unsigned int approx_nodes, num_slabs, i;
 
 	if (!bt)
 		return;
@@ -120,12 +129,28 @@ void bonsai_init_hint(struct bonsai_tree *bt, unsigned int item_count_hint, gfp_
 	approx_nodes = (item_count_hint + 9) / 10;
 	if (approx_nodes == 0)
 		approx_nodes = 1;
-	cap = min_t(unsigned int, BONSAI_NODES_PER_SLAB, roundup_pow_of_two(approx_nodes));
 
-	bt->node_slabs[0] = kmalloc(cap * BONSAI_NODE_SIZE, gfp);
-	if (bt->node_slabs[0]) {
-		bt->slab0_cap_nodes = cap;
-		bt->num_node_slabs = 1;
+	if (approx_nodes > 240)
+		bt->is_u16 = true;
+
+	if (approx_nodes <= BONSAI_NODES_PER_SLAB) {
+		unsigned int cap = roundup_pow_of_two(approx_nodes);
+
+		bt->node_slabs[0] = kmalloc(cap * BONSAI_NODE_SIZE, gfp);
+		if (bt->node_slabs[0]) {
+			bt->slab0_cap_nodes = cap;
+			bt->num_node_slabs = 1;
+		}
+	} else {
+		num_slabs = min_t(unsigned int, BONSAI_MAX_NODE_SLABS,
+				  (approx_nodes + BONSAI_NODES_PER_SLAB - 1) / BONSAI_NODES_PER_SLAB);
+		bt->slab0_cap_nodes = BONSAI_NODES_PER_SLAB;
+		for (i = 0; i < num_slabs; i++) {
+			bt->node_slabs[i] = kmalloc(BONSAI_SLAB_SIZE, gfp);
+			if (!bt->node_slabs[i])
+				break;
+			bt->num_node_slabs++;
+		}
 	}
 }
 EXPORT_SYMBOL_GPL(bonsai_init_hint);
@@ -238,6 +263,69 @@ void bonsai_seal(struct bonsai_tree *bt)
 	}
 }
 EXPORT_SYMBOL_GPL(bonsai_seal);
+
+int bonsai_clone(const struct bonsai_tree *src, struct bonsai_tree *dst, gfp_t gfp)
+{
+	unsigned int i;
+	struct bonsai_val_slab *vslab, **tail_ptr;
+
+	if (!src || !dst)
+		return -EINVAL;
+
+	bonsai_init(dst);
+
+	if (!src->node_count || !src->root_idx)
+		return 0;
+
+	/* 0. Copy node slabs */
+	for (i = 0; i < src->num_node_slabs; i++) {
+		size_t slab_size = (i == 0)
+			? ((size_t)src->slab0_cap_nodes * BONSAI_NODE_SIZE)
+			: BONSAI_SLAB_SIZE;
+
+		dst->node_slabs[i] = kmalloc(slab_size, gfp);
+		if (!dst->node_slabs[i]) {
+			bonsai_destroy(dst);
+			return -ENOMEM;
+		}
+		memcpy(dst->node_slabs[i], src->node_slabs[i], slab_size);
+		dst->num_node_slabs++;
+	}
+
+	/* 1. Copy value slabs */
+	tail_ptr = &dst->val_slabs;
+	for (vslab = src->val_slabs; vslab; vslab = vslab->next) {
+		struct bonsai_val_slab *new_vslab;
+		size_t total_size = sizeof(*new_vslab) + vslab->size;
+
+		new_vslab = kmalloc(total_size, gfp);
+		if (!new_vslab) {
+			bonsai_destroy(dst);
+			return -ENOMEM;
+		}
+		new_vslab->size = vslab->size;
+		new_vslab->used = vslab->used;
+		new_vslab->next = NULL;
+		memcpy(new_vslab->data, vslab->data, vslab->used);
+
+		*tail_ptr = new_vslab;
+		tail_ptr = &new_vslab->next;
+		dst->num_val_slabs++;
+	}
+
+	/* 2. Copy metadata fields */
+	dst->slab0_cap_nodes = src->slab0_cap_nodes;
+	dst->height = src->height;
+	dst->root_idx = src->root_idx;
+	dst->is_u16 = src->is_u16;
+	dst->is_sealed = src->is_sealed;
+	dst->val_bytes_used = src->val_bytes_used;
+	dst->node_count = src->node_count;
+	dst->entry_count = src->entry_count;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(bonsai_clone);
 
 void bonsai_reset(struct bonsai_tree *bt)
 {
@@ -470,6 +558,12 @@ int bonsai_store_range(struct bonsai_tree *bt, unsigned long first,
 	if (!bt || WARN_ON_ONCE(bt->is_sealed))
 		return -EPERM;
 
+	if (!bt->is_u16 && bt->node_count >= 240) {
+		ret = bonsai_repot_to_u16(bt, gfp);
+		if (ret)
+			return ret;
+	}
+
 	if (!bt->root_idx) {
 		curr = bonsai_alloc_node(bt, BONSAI_TYPE_LEAF, gfp);
 		if (!curr)
@@ -650,7 +744,10 @@ int bonsai_store_range(struct bonsai_tree *bt, unsigned long first,
 		union bonsai_node *new_branch;
 		u16 new_branch_idx;
 		int old_pivots = node->m.num_pivots;
-		int mid = old_pivots / 2;
+		int total_pivots = old_pivots + 1;
+		int mid = total_pivots / 2;
+		int r_pivots = total_pivots - 1 - mid;
+		u8 mask_node = 0, mask_new = 0;
 		unsigned long sep_pivot;
 		enum bonsai_node_type b_type = bt->is_u16
 			? BONSAI_TYPE_BRANCH_16 : BONSAI_TYPE_BRANCH_8;
@@ -663,92 +760,105 @@ int bonsai_store_range(struct bonsai_tree *bt, unsigned long first,
 		new_branch_idx = bonsai_node_idx(bt, new_branch);
 
 		if (!bt->is_u16) {
-			if (slot == old_pivots) {
-				/* Append-optimized branch split */
-				sep_pivot = insert_pivot;
-				new_branch->b8.child_idx[0] = (u8)insert_child_idx;
-				new_branch->b8.meta.num_pivots = 0;
-			} else {
-				sep_pivot = node->b8.pivot[mid];
-				for (i = mid + 1; i < old_pivots; i++) {
-					new_branch->b8.pivot[i - (mid + 1)] = node->b8.pivot[i];
-					node->b8.pivot[i] = 0;
-				}
-				for (i = mid + 1; i <= old_pivots; i++) {
-					new_branch->b8.child_idx[i - (mid + 1)] =
-						node->b8.child_idx[i];
-					node->b8.child_idx[i] = 0;
-				}
-				node->b8.pivot[mid] = 0;
-				new_branch->b8.meta.num_pivots = old_pivots - 1 - mid;
-				node->b8.meta.num_pivots = mid;
+			unsigned long temp_pivots[BONSAI_BRANCH_SLOTS_8];
+			u8 temp_children[BONSAI_BRANCH_SLOTS_8 + 1];
 
-				if (slot <= mid) {
-					for (i = node->b8.meta.num_pivots; i > slot; i--) {
-						node->b8.pivot[i] = node->b8.pivot[i - 1];
-						node->b8.child_idx[i + 1] = node->b8.child_idx[i];
-					}
-					node->b8.pivot[slot] = insert_pivot;
-					node->b8.child_idx[slot + 1] = (u8)insert_child_idx;
-					node->b8.meta.num_pivots++;
-				} else {
-					int b_slot = slot - (mid + 1);
+			for (i = 0; i < slot; i++)
+				temp_pivots[i] = node->b8.pivot[i];
+			temp_pivots[slot] = insert_pivot;
+			for (i = slot; i < old_pivots; i++)
+				temp_pivots[i + 1] = node->b8.pivot[i];
 
-					for (i = new_branch->b8.meta.num_pivots; i > b_slot; i--) {
-						new_branch->b8.pivot[i] =
-							new_branch->b8.pivot[i - 1];
-						new_branch->b8.child_idx[i + 1] =
-							new_branch->b8.child_idx[i];
-					}
-					new_branch->b8.pivot[b_slot] = insert_pivot;
-					new_branch->b8.child_idx[b_slot + 1] = (u8)insert_child_idx;
-					new_branch->b8.meta.num_pivots++;
-				}
-			}
+			for (i = 0; i <= slot; i++)
+				temp_children[i] = node->b8.child_idx[i];
+			temp_children[slot + 1] = (u8)insert_child_idx;
+			for (i = slot + 1; i <= old_pivots; i++)
+				temp_children[i + 1] = node->b8.child_idx[i];
+
+			sep_pivot = temp_pivots[mid];
+
+			for (i = 0; i < mid; i++)
+				node->b8.pivot[i] = temp_pivots[i];
+			for (i = mid; i < BONSAI_BRANCH_SLOTS_8 - 1; i++)
+				node->b8.pivot[i] = 0;
+
+			for (i = 0; i <= mid; i++)
+				node->b8.child_idx[i] = temp_children[i];
+			for (i = mid + 1; i < BONSAI_BRANCH_SLOTS_8; i++)
+				node->b8.child_idx[i] = 0;
+
+			node->b8.meta.num_pivots = mid;
+
+			for (i = 0; i < r_pivots; i++)
+				new_branch->b8.pivot[i] = temp_pivots[mid + 1 + i];
+			for (i = r_pivots; i < BONSAI_BRANCH_SLOTS_8 - 1; i++)
+				new_branch->b8.pivot[i] = 0;
+
+			for (i = 0; i <= r_pivots; i++)
+				new_branch->b8.child_idx[i] = temp_children[mid + 1 + i];
+			for (i = r_pivots + 1; i < BONSAI_BRANCH_SLOTS_8; i++)
+				new_branch->b8.child_idx[i] = 0;
+
+			new_branch->b8.meta.num_pivots = r_pivots;
 		} else {
-			if (slot == old_pivots) {
-				/* Append-optimized branch split */
-				sep_pivot = insert_pivot;
-				new_branch->b16.child_idx[0] = insert_child_idx;
-				new_branch->b16.meta.num_pivots = 0;
-			} else {
-				sep_pivot = node->b16.pivot[mid];
-				for (i = mid + 1; i < old_pivots; i++) {
-					new_branch->b16.pivot[i - (mid + 1)] = node->b16.pivot[i];
-					node->b16.pivot[i] = 0;
-				}
-				for (i = mid + 1; i <= old_pivots; i++) {
-					new_branch->b16.child_idx[i - (mid + 1)] =
-						node->b16.child_idx[i];
-					node->b16.child_idx[i] = 0;
-				}
-				node->b16.pivot[mid] = 0;
-				new_branch->b16.meta.num_pivots = old_pivots - 1 - mid;
-				node->b16.meta.num_pivots = mid;
+			unsigned long temp_pivots[BONSAI_BRANCH_SLOTS_16];
+			u16 temp_children[BONSAI_BRANCH_SLOTS_16 + 1];
 
-				if (slot <= mid) {
-					for (i = node->b16.meta.num_pivots; i > slot; i--) {
-						node->b16.pivot[i] = node->b16.pivot[i - 1];
-						node->b16.child_idx[i + 1] = node->b16.child_idx[i];
-					}
-					node->b16.pivot[slot] = insert_pivot;
-					node->b16.child_idx[slot + 1] = insert_child_idx;
-					node->b16.meta.num_pivots++;
-				} else {
-					int b_slot = slot - (mid + 1);
+			for (i = 0; i < slot; i++)
+				temp_pivots[i] = node->b16.pivot[i];
+			temp_pivots[slot] = insert_pivot;
+			for (i = slot; i < old_pivots; i++)
+				temp_pivots[i + 1] = node->b16.pivot[i];
 
-					for (i = new_branch->b16.meta.num_pivots; i > b_slot; i--) {
-						new_branch->b16.pivot[i] =
-							new_branch->b16.pivot[i - 1];
-						new_branch->b16.child_idx[i + 1] =
-							new_branch->b16.child_idx[i];
-					}
-					new_branch->b16.pivot[b_slot] = insert_pivot;
-					new_branch->b16.child_idx[b_slot + 1] = insert_child_idx;
-					new_branch->b16.meta.num_pivots++;
-				}
-			}
+			for (i = 0; i <= slot; i++)
+				temp_children[i] = node->b16.child_idx[i];
+			temp_children[slot + 1] = insert_child_idx;
+			for (i = slot + 1; i <= old_pivots; i++)
+				temp_children[i + 1] = node->b16.child_idx[i];
+
+			sep_pivot = temp_pivots[mid];
+
+			for (i = 0; i < mid; i++)
+				node->b16.pivot[i] = temp_pivots[i];
+			for (i = mid; i < BONSAI_BRANCH_SLOTS_16 - 1; i++)
+				node->b16.pivot[i] = 0;
+
+			for (i = 0; i <= mid; i++)
+				node->b16.child_idx[i] = temp_children[i];
+			for (i = mid + 1; i < BONSAI_BRANCH_SLOTS_16; i++)
+				node->b16.child_idx[i] = 0;
+
+			node->b16.meta.num_pivots = mid;
+
+			for (i = 0; i < r_pivots; i++)
+				new_branch->b16.pivot[i] = temp_pivots[mid + 1 + i];
+			for (i = r_pivots; i < BONSAI_BRANCH_SLOTS_16 - 1; i++)
+				new_branch->b16.pivot[i] = 0;
+
+			for (i = 0; i <= r_pivots; i++)
+				new_branch->b16.child_idx[i] = temp_children[mid + 1 + i];
+			for (i = r_pivots + 1; i < BONSAI_BRANCH_SLOTS_16; i++)
+				new_branch->b16.child_idx[i] = 0;
+
+			new_branch->b16.meta.num_pivots = r_pivots;
 		}
+
+		for (i = 0; i <= node->m.num_pivots; i++) {
+			u16 cidx = !bt->is_u16 ? node->b8.child_idx[i] : node->b16.child_idx[i];
+			union bonsai_node *c = bonsai_node_at(bt, cidx);
+
+			if (c)
+				mask_node |= c->m.tag_mask;
+		}
+		for (i = 0; i <= new_branch->m.num_pivots; i++) {
+			u16 cidx = !bt->is_u16 ? new_branch->b8.child_idx[i] : new_branch->b16.child_idx[i];
+			union bonsai_node *c = bonsai_node_at(bt, cidx);
+
+			if (c)
+				mask_new |= c->m.tag_mask;
+		}
+		node->m.tag_mask = mask_node;
+		new_branch->m.tag_mask = mask_new;
 
 		insert_child_idx = new_branch_idx;
 		insert_pivot = sep_pivot;
@@ -793,29 +903,82 @@ int bonsai_store(struct bonsai_tree *bt, unsigned long index, void *val, gfp_t g
 }
 EXPORT_SYMBOL_GPL(bonsai_store);
 
-int bonsai_to_maple(const struct bonsai_tree *bt, struct maple_tree *mt, gfp_t gfp)
+struct bonsai_to_maple_ctx {
+	struct maple_tree *mt;
+	unsigned long prev_end;
+	unsigned long prev_tag;
+	bool is_first;
+	gfp_t gfp;
+	int err;
+};
+
+static void bonsai_to_maple_walk_node(const struct bonsai_tree *bt, u16 node_idx,
+				      struct bonsai_to_maple_ctx *ctx)
 {
-	unsigned int idx;
+	union bonsai_node *node;
+	int i, num_children;
 
-	if (!bt || !bt->num_node_slabs || !mt)
-		return -EINVAL;
+	if (!node_idx || ctx->err)
+		return;
 
-	for (idx = 1; idx <= bt->node_count; idx++) {
-		union bonsai_node *n = bonsai_node_at(bt, idx);
+	node = bonsai_node_at(bt, node_idx);
+	if (!node)
+		return;
 
-		if (n && n->m.node_type == BONSAI_TYPE_LEAF) {
-			int i, count = n->l.meta.num_pivots;
+	if (node->m.node_type == BONSAI_TYPE_LEAF) {
+		int count = node->l.meta.num_pivots;
 
-			for (i = 0; i < count; i++) {
-				unsigned long key = n->l.pivot[i];
-				void *val = n->l.slot[i];
+		for (i = 0; i < count; i++) {
+			unsigned long end = node->l.pivot[i];
+			unsigned long tag = end & (0xFULL << 60);
+			unsigned long start;
+			void *val = node->l.slot[i];
 
-				if (val)
-					mtree_store_range(mt, key, key, val, gfp);
+			if (ctx->is_first || tag != ctx->prev_tag) {
+				start = tag;
+				ctx->prev_tag = tag;
+				ctx->is_first = false;
+			} else {
+				start = ctx->prev_end + 1;
+			}
+			ctx->prev_end = end;
+
+			if (val && start <= end) {
+				ctx->err = mtree_store_range(ctx->mt, start, end, val, ctx->gfp);
+				if (ctx->err)
+					return;
 			}
 		}
+		return;
 	}
-	return 0;
+
+	num_children = node->m.num_pivots + 1;
+	for (i = 0; i < num_children; i++) {
+		u16 child_idx = (node->m.node_type == BONSAI_TYPE_BRANCH_8)
+			? node->b8.child_idx[i]
+			: node->b16.child_idx[i];
+
+		if (child_idx)
+			bonsai_to_maple_walk_node(bt, child_idx, ctx);
+	}
+}
+
+int bonsai_to_maple(const struct bonsai_tree *bt, struct maple_tree *mt, gfp_t gfp)
+{
+	struct bonsai_to_maple_ctx ctx = {
+		.mt = mt,
+		.prev_end = 0,
+		.prev_tag = 0,
+		.is_first = true,
+		.gfp = gfp,
+		.err = 0,
+	};
+
+	if (!bt || !bt->num_node_slabs || !bt->root_idx || !mt)
+		return -EINVAL;
+
+	bonsai_to_maple_walk_node(bt, bt->root_idx, &ctx);
+	return ctx.err;
 }
 EXPORT_SYMBOL_GPL(bonsai_to_maple);
 
@@ -837,6 +1000,119 @@ int maple_to_bonsai(struct maple_tree *mt, struct bonsai_tree *bt, gfp_t gfp)
 		}
 	}
 	mas_unlock(&mas);
+	bonsai_seal(bt);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(maple_to_bonsai);
+
+struct bonsai_repot_ctx {
+	struct bonsai_tree *new_bt;
+	unsigned long prev_end;
+	unsigned long prev_tag;
+	bool is_first;
+	gfp_t gfp;
+	int err;
+};
+
+static void bonsai_repot_walk(const struct bonsai_tree *bt, u16 node_idx,
+			      struct bonsai_repot_ctx *ctx)
+{
+	union bonsai_node *node;
+	int i, num_children;
+
+	if (!node_idx || ctx->err)
+		return;
+
+	node = bonsai_node_at(bt, node_idx);
+	if (!node)
+		return;
+
+	if (node->m.node_type == BONSAI_TYPE_LEAF) {
+		int count = node->l.meta.num_pivots;
+
+		for (i = 0; i < count; i++) {
+			unsigned long end = node->l.pivot[i];
+			unsigned long tag = end & (0xFULL << 60);
+			unsigned long start;
+			void *val = node->l.slot[i];
+
+			if (ctx->is_first || tag != ctx->prev_tag) {
+				start = tag;
+				ctx->prev_tag = tag;
+				ctx->is_first = false;
+			} else {
+				start = ctx->prev_end + 1;
+			}
+			ctx->prev_end = end;
+
+			if (val && start <= end) {
+				ctx->err = bonsai_store_range(ctx->new_bt, start, end, val, ctx->gfp);
+				if (ctx->err)
+					return;
+			}
+		}
+		return;
+	}
+
+	num_children = node->m.num_pivots + 1;
+	for (i = 0; i < num_children; i++) {
+		u16 child_idx = (node->m.node_type == BONSAI_TYPE_BRANCH_8)
+			? node->b8.child_idx[i]
+			: node->b16.child_idx[i];
+
+		if (child_idx)
+			bonsai_repot_walk(bt, child_idx, ctx);
+	}
+}
+
+int bonsai_repot_to_u16(struct bonsai_tree *bt, gfp_t gfp)
+{
+	struct bonsai_tree new_bt;
+	struct bonsai_repot_ctx ctx;
+	int i;
+
+	if (!bt || bt->is_u16 || !bt->root_idx)
+		return 0;
+
+	bonsai_init_hint(&new_bt, bt->entry_count ? bt->entry_count : 2500, gfp);
+	new_bt.is_u16 = true;
+
+	/* Preserve value slabs */
+	new_bt.val_slabs = bt->val_slabs;
+	new_bt.num_val_slabs = bt->num_val_slabs;
+	new_bt.val_bytes_used = bt->val_bytes_used;
+
+	ctx.new_bt = &new_bt;
+	ctx.prev_end = 0;
+	ctx.prev_tag = 0;
+	ctx.is_first = true;
+	ctx.gfp = gfp;
+	ctx.err = 0;
+
+	bonsai_repot_walk(bt, bt->root_idx, &ctx);
+	if (ctx.err) {
+		new_bt.val_slabs = NULL;
+		bonsai_destroy(&new_bt);
+		return ctx.err;
+	}
+
+	/* Free old node slabs */
+	for (i = 0; i < bt->num_node_slabs; i++) {
+		kfree(bt->node_slabs[i]);
+		bt->node_slabs[i] = NULL;
+	}
+
+	/* Transfer new tree state into bt */
+	bt->num_node_slabs = new_bt.num_node_slabs;
+	for (i = 0; i < BONSAI_MAX_NODE_SLABS; i++)
+		bt->node_slabs[i] = new_bt.node_slabs[i];
+	bt->slab0_cap_nodes = new_bt.slab0_cap_nodes;
+	bt->height = new_bt.height;
+	bt->root_idx = new_bt.root_idx;
+	bt->is_u16 = true;
+	bt->node_count = new_bt.node_count;
+	bt->entry_count = new_bt.entry_count;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(bonsai_repot_to_u16);

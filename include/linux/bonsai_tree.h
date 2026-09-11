@@ -84,9 +84,9 @@ static_assert(offsetof(struct bonsai_leaf, meta) == 0);
  * 16 nodes per slab = 4 KiB (1 page)
  * Up to 64 slabs = 1024 nodes (256 KiB capacity)
  */
-#define BONSAI_NODES_PER_SLAB	16
-#define BONSAI_SLAB_SHIFT	4
-#define BONSAI_SLAB_MASK	0x0F
+#define BONSAI_NODES_PER_SLAB	64
+#define BONSAI_SLAB_SHIFT	6
+#define BONSAI_SLAB_MASK	0x3F
 #define BONSAI_SLAB_SIZE	(BONSAI_NODES_PER_SLAB * sizeof(union bonsai_node))
 #define BONSAI_MAX_NODE_SLABS	64
 
@@ -124,6 +124,7 @@ void bonsai_init_hint(struct bonsai_tree *bt, unsigned int item_count_hint, gfp_
 void bonsai_destroy(struct bonsai_tree *bt);
 void bonsai_reset(struct bonsai_tree *bt);
 void bonsai_seal(struct bonsai_tree *bt);
+int bonsai_clone(const struct bonsai_tree *src, struct bonsai_tree *dst, gfp_t gfp);
 void *bonsai_alloc_val_space(struct bonsai_tree *bt, size_t len, gfp_t gfp);
 const char *bonsai_copy_string_pool(struct bonsai_tree *bt, const char *src, size_t len, gfp_t gfp);
 
@@ -134,6 +135,7 @@ int bonsai_store_range(struct bonsai_tree *bt, unsigned long first,
 		       unsigned long last, void *val, gfp_t gfp);
 int bonsai_store(struct bonsai_tree *bt, unsigned long index, void *val, gfp_t gfp);
 int bonsai_repot(struct bonsai_tree *bt, unsigned int new_order, gfp_t gfp);
+int bonsai_repot_to_u16(struct bonsai_tree *bt, gfp_t gfp);
 
 /* Maple Tree Graduation & Potting Bridge */
 struct maple_tree;
