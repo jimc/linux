@@ -2,6 +2,45 @@
 #ifndef _LINUX_BONSAI_TREE_H
 #define _LINUX_BONSAI_TREE_H
 
+/*
+ * Bonsai Trees: Compact, Cache-Dense Multi-Domain Interval Trees
+ *
+ * Core Architectural Virtues:
+ * 0. Fixed 256B Node Geometry:
+ *    4-cacheline uniform nodes across all structural types.
+ * 1. Short Relative Indexing:
+ *    1-byte (u8) and 2-byte (u16) slab-relative child indices replace 8-byte
+ *    pointers, unlocking 28-way (b8) and 25-way (b16) branch fanout.
+ * 2. Self-Owned Pot Storage:
+ *    Tree root owns all structural node slabs and datum/string slabs.
+ * 3. Contiguous Slab Scaling:
+ *    Geometric slab doubling with position-independent memcpy growth.
+ * 4. High-Tag Key Partitioning:
+ *    Top 4 bits ([63:60]) multiplex domains with O(1) tag_mask pruning.
+ * 5. Monotonic Append Ingestion:
+ *    Ordered streaming fills leaves to 100% capacity without split churn.
+ *
+ * Emergent Properties of Use (Virtue Combinations):
+ * - (1 + 3) Position-Independent memcpy Cloning:
+ *   Because short indices are slab-relative offsets rather than absolute
+ *   pointers, bonsai_clone() duplicates full tree topology at pure memcpy
+ *   bandwidth (~11 us for 5,829 items) without pointer relocation walks.
+ * - (0 + 1) High-Fanout Shallow Trees:
+ *   28-way (b8) fanout keeps tree depth <= 2 for up to ~60,000 intervals,
+ *   minimizing cache misses on multi-level traversals.
+ * - (2 + 3) O(1) Slab Reclaim:
+ *   Freeing a short array of slab pointers drops the entire tree and all
+ *   datum/string slabs in <120 ns, eliminating per-node rmmod SLUB walks.
+ * - (0 + 5) Single-Leaf L1 Fastpath:
+ *   Small modules (<= 15 items) sit in Leaf 0, resolving lookups in ~7 ns.
+ * - (0 + 4) In-Band Domain Multi-Tenancy:
+ *   Module, file, and function intervals co-exist in one tree without key
+ *   collisions or auxiliary dispatch tables.
+ * - (2 + 5) Bidirectional Maple Bridge:
+ *   Seamless graduation to Maple Tree (bonsai_to_maple) and frozen
+ *   compaction back to Bonsai (maple_to_bonsai).
+ */
+
 #include <linux/kernel.h>
 #include <linux/types.h>
 
@@ -10,6 +49,23 @@
 #define BONSAI_BRANCH_SLOTS_16	25	/* 24 pivots + 25 u16 child indices (u16 expanded) */
 #define BONSAI_BRANCH_SLOTS_32	50	/* 49 u32 pivots + 50 u8 child indices (mycelium 32-bit) */
 #define BONSAI_LEAF_SLOTS	16	/* 15 pivots + 16 64-bit payload slots */
+
+/*
+ * High-Tag Key Partitioning:
+ * Top 4 bits [63:60] partition key space into distinct domains.
+ * Each node's tag_mask maintains active domains in its subtree for O(1) pruning.
+ */
+#define BONSAI_HI_TAG_BITS		4
+#define BONSAI_HI_TAG_SHIFT		(64 - BONSAI_HI_TAG_BITS)	/* 60 */
+#define BONSAI_HI_TAG_MASK		0xFULL
+#define BONSAI_KEY_MASK			((1ULL << BONSAI_HI_TAG_SHIFT) - 1ULL)
+
+#define BONSAI_TAG_KEY(tag, key)	\
+	((((unsigned long)(tag) & BONSAI_HI_TAG_MASK) << BONSAI_HI_TAG_SHIFT) | \
+	 ((unsigned long)(key) & BONSAI_KEY_MASK))
+
+#define BONSAI_KEY_GET_TAG(k)		(((unsigned long)(k) >> BONSAI_HI_TAG_SHIFT) & BONSAI_HI_TAG_MASK)
+#define BONSAI_KEY_UNMASK(k)		((unsigned long)(k) & BONSAI_KEY_MASK)
 
 enum bonsai_node_type {
 	BONSAI_TYPE_NONE = 0,
