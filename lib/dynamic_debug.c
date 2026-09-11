@@ -2529,6 +2529,33 @@ static unsigned long ddebug_shrinker_scan(struct shrinker *shrinker,
 
 	return freed ? freed : SHRINK_STOP;
 }
+int ddebug_export_builtin_site_map(struct bonsai_tree *out_bt,
+				   struct maple_tree *out_mt,
+				   struct _ddebug **start_descs,
+				   size_t *num_descs)
+{
+	int ret = 0;
+
+	mutex_lock(&ddebug_lock);
+	if (!dd_builtin_site_map.root_idx && dd_builtin_compressed_sites)
+		ddebug_reconstruct_site_map(NULL);
+
+	if (out_bt)
+		ret = bonsai_clone(&dd_builtin_site_map, out_bt, GFP_KERNEL);
+	if (!ret && out_mt)
+		ret = bonsai_to_maple(&dd_builtin_site_map, out_mt, GFP_KERNEL);
+
+	if (!ret) {
+		if (start_descs)
+			*start_descs = __start___dyndbg_descs;
+		if (num_descs)
+			*num_descs = __stop___dyndbg_descs - __start___dyndbg_descs;
+	}
+	mutex_unlock(&ddebug_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(ddebug_export_builtin_site_map);
+
 static __initdata int ddebug_init_success;
 
 static int __init dynamic_debug_init_control(void)

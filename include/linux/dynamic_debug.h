@@ -601,6 +601,13 @@ void ddebug_increment_call_count(void);
 
 #ifdef CONFIG_DYNAMIC_DEBUG_CORE
 
+struct bonsai_tree;
+struct maple_tree;
+int ddebug_export_builtin_site_map(struct bonsai_tree *out_bt,
+				   struct maple_tree *out_mt,
+				   struct _ddebug **start_descs,
+				   size_t *num_descs);
+
 extern int ddebug_dyndbg_module_param_cb(char *param, char *val,
 					const char *modname);
 struct kernel_param;
