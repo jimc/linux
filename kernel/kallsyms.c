@@ -113,40 +113,17 @@ static char kallsyms_get_symbol_type(unsigned int off)
 
 
 /*
- * Find the offset on the compressed stream given and index in the
+ * Find the offset on the compressed stream given an index in the
  * kallsyms array.
  */
 static unsigned int get_symbol_offset(unsigned long pos)
 {
-	const u8 *name;
-	int i, len;
+	unsigned int i, off = 0;
 
-	/*
-	 * Use the closest marker we have. We have markers every 256 positions,
-	 * so that should be close enough.
-	 */
-	name = &kallsyms_names[kallsyms_markers[pos >> 8]];
+	for (i = 0; i < 3; i++)
+		off = (off << 8) | kallsyms_names_offsets[3 * pos + i];
 
-	/*
-	 * Sequentially scan all the symbols up to the point we're searching
-	 * for. Every symbol is stored in a [<len>][<len> bytes of data] format,
-	 * so we just need to add the len to the current pointer for every
-	 * symbol we wish to skip.
-	 */
-	for (i = 0; i < (pos & 0xFF); i++) {
-		len = *name;
-
-		/*
-		 * If MSB is 1, it is a "big" symbol, so we need to look into
-		 * the next byte (and skip it, too).
-		 */
-		if ((len & 0x80) != 0)
-			len = ((len & 0x7F) | (name[1] << 7)) + 1;
-
-		name = name + len + 1;
-	}
-
-	return name - kallsyms_names;
+	return off;
 }
 
 unsigned long kallsyms_sym_address(int idx)
@@ -239,6 +216,7 @@ unsigned long kallsyms_lookup_name(const char *name)
 
 	return module_kallsyms_lookup_name(name);
 }
+EXPORT_SYMBOL_GPL(kallsyms_lookup_name);
 
 /*
  * Iterate over all symbols in vmlinux.  For symbols from modules use
@@ -435,6 +413,7 @@ int lookup_symbol_name(unsigned long addr, char *symname)
 	/* See if it's in a module. */
 	return lookup_module_symbol_name(addr, symname);
 }
+EXPORT_SYMBOL_GPL(lookup_symbol_name);
 
 #ifdef CONFIG_STACKTRACE_BUILD_ID
 

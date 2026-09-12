@@ -26,6 +26,7 @@
 #include <linux/extable.h>
 #include <linux/jump_label.h>
 #include <linux/tracepoint.h>
+#include <linux/kallsyms.h>
 #include <linux/uaccess.h>
 
 static bool do_stress = true;
@@ -1626,6 +1627,107 @@ static void bench_live_tracepoint(unsigned int num_lookups_req)
 		lin_rnd_ns / lin_lookups, bt_rnd_ns / lookups);
 }
 
+static int test_bonsai_live_kallsyms(void)
+{
+	static const char * const test_symbols[] = {
+		"schedule",
+		"vfs_read",
+		"do_exit",
+		"_printk",
+		"vfree",
+		"kfree",
+		"panic",
+	};
+	char symname[KSYM_NAME_LEN];
+	size_t i;
+	int errs = 0;
+
+	for (i = 0; i < ARRAY_SIZE(test_symbols); i++) {
+		const char *name = test_symbols[i];
+		unsigned long addr = kallsyms_lookup_name(name);
+
+		if (!addr) {
+			pr_err("kallsyms test: symbol %s not found via kallsyms_lookup_name\n", name);
+			errs++;
+			continue;
+		}
+
+		if (lookup_symbol_name(addr, symname) != 0) {
+			pr_err("kallsyms test: addr 0x%lx for %s failed lookup_symbol_name\n", addr, name);
+			errs++;
+			continue;
+		}
+
+		if (strcmp(symname, name) != 0) {
+			pr_err("kallsyms test: addr 0x%lx resolved to '%s', expected '%s'\n",
+			       addr, symname, name);
+			errs++;
+		}
+	}
+
+	/* Negative probe */
+	if (kallsyms_lookup_name("non_existent_symbol_xyz99999") != 0) {
+		pr_err("kallsyms test: negative probe false positive\n");
+		errs++;
+	}
+
+	if (errs) {
+		pr_err("live kallsyms test: FAIL (%d errors)\n", errs);
+		return -EINVAL;
+	}
+
+	pr_info("live kallsyms test (%zu symbols): PASS\n", ARRAY_SIZE(test_symbols));
+	return 0;
+}
+
+static void bench_live_kallsyms(unsigned int num_lookups_req)
+{
+	static const char * const test_symbols[] = {
+		"schedule",
+		"vfs_read",
+		"do_exit",
+		"_printk",
+		"vfree",
+		"kfree",
+		"panic",
+	};
+	unsigned long addrs[ARRAY_SIZE(test_symbols)];
+	char symname[KSYM_NAME_LEN];
+	unsigned int lookups = num_lookups_req ? min_t(unsigned int, num_lookups_req, 100000) : 100000;
+	ktime_t t0, t1;
+	u64 name_lookup_ns, addr_lookup_ns;
+	size_t i;
+	unsigned long addr_sink = 0;
+	int ret_sink = 0;
+
+	for (i = 0; i < ARRAY_SIZE(test_symbols); i++)
+		addrs[i] = kallsyms_lookup_name(test_symbols[i]);
+
+	/* Name lookup benchmark */
+	t0 = ktime_get();
+	for (i = 0; i < lookups; i++) {
+		const char *name = test_symbols[i % ARRAY_SIZE(test_symbols)];
+		addr_sink = kallsyms_lookup_name(name);
+		OPTIMIZER_HIDE_VAR(addr_sink);
+	}
+	t1 = ktime_get();
+	name_lookup_ns = ktime_to_ns(ktime_sub(t1, t0));
+
+	/* Address lookup benchmark */
+	t0 = ktime_get();
+	for (i = 0; i < lookups; i++) {
+		unsigned long a = addrs[i % ARRAY_SIZE(test_symbols)];
+		ret_sink = lookup_symbol_name(a, symname);
+		OPTIMIZER_HIDE_VAR(ret_sink);
+	}
+	t1 = ktime_get();
+	addr_lookup_ns = ktime_to_ns(ktime_sub(t1, t0));
+
+	pr_info("=== Live Kallsyms Direct-Offset Benchmark (%u lookups) ===\n", lookups);
+	pr_info("  Name Lookup : %llu ns/op (kallsyms_lookup_name)\n", name_lookup_ns / lookups);
+	pr_info("  Addr Lookup : %llu ns/op (lookup_symbol_name)\n", addr_lookup_ns / lookups);
+}
+
 static const unsigned int scale_steps[] = {
 	10, 50, 250, 1000, 4000, 8192, 16384
 };
@@ -1927,6 +2029,8 @@ static int run_live_tests(void)
 		failures++;
 	if (test_bonsai_live_tracepoint())
 		failures++;
+	if (test_bonsai_live_kallsyms())
+		failures++;
 	return failures;
 }
 
@@ -1957,6 +2061,7 @@ static void run_benchmarks(void)
 	bench_live_jump_label(num_lookups);
 	bench_live_mod_tree(num_lookups);
 	bench_live_tracepoint(num_lookups);
+	bench_live_kallsyms(num_lookups);
 	for (i = 0; i < ARRAY_SIZE(scale_steps); i++) {
 		if (scale_steps[i] > max_scale)
 			break;
