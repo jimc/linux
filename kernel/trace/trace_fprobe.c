@@ -1015,19 +1015,28 @@ static void __find_tracepoint_cb(struct tracepoint *tp, void *priv)
 static struct tracepoint *find_tracepoint(const char *tp_name,
 					  struct module **tp_mod)
 {
-	struct __find_tracepoint_cb_data data = {
-		.tp_name = tp_name,
-		.mod = NULL,
-	};
+	struct tracepoint *tpoint;
 
-	for_each_kernel_tracepoint(__find_tracepoint_cb, &data);
-
-	if (!data.tpoint && IS_ENABLED(CONFIG_MODULES)) {
-		for_each_module_tracepoint(__find_tracepoint_module_cb, &data);
-		*tp_mod = data.mod;
+	tpoint = tracepoint_find(tp_name);
+	if (tpoint) {
+		if (tp_mod)
+			*tp_mod = NULL;
+		return tpoint;
 	}
 
-	return data.tpoint;
+	if (IS_ENABLED(CONFIG_MODULES)) {
+		struct __find_tracepoint_cb_data data = {
+			.tp_name = tp_name,
+			.mod = NULL,
+		};
+
+		for_each_module_tracepoint(__find_tracepoint_module_cb, &data);
+		if (tp_mod)
+			*tp_mod = data.mod;
+		return data.tpoint;
+	}
+
+	return NULL;
 }
 
 #ifdef CONFIG_MODULES

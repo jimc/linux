@@ -54,6 +54,14 @@ tracepoint_probe_register_may_exist(struct tracepoint *tp, void *probe,
 extern void
 for_each_kernel_tracepoint(void (*fct)(struct tracepoint *tp, void *priv),
 		void *priv);
+extern struct tracepoint *tracepoint_find(const char *name);
+
+#if IS_ENABLED(CONFIG_TEST_BONSAI_TREE)
+struct bonsai_tree;
+extern int tracepoint_export_bonsai_tree(struct bonsai_tree **bt,
+					 tracepoint_ptr_t **start,
+					 size_t *count);
+#endif
 
 #ifdef CONFIG_MODULES
 struct tp_module {

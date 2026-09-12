@@ -25,6 +25,7 @@
 #include <linux/seq_file.h>
 #include <linux/extable.h>
 #include <linux/jump_label.h>
+#include <linux/tracepoint.h>
 #include <linux/uaccess.h>
 
 static bool do_stress = true;
@@ -1387,6 +1388,142 @@ static void bench_live_mod_tree(unsigned int num_lookups_req)
 #endif
 }
 
+static int test_bonsai_live_tracepoint(void)
+{
+	struct bonsai_tree *bt = NULL;
+	tracepoint_ptr_t *start = NULL;
+	size_t count = 0, i, errs = 0;
+	int ret;
+
+	ret = tracepoint_export_bonsai_tree(&bt, &start, &count);
+	if (ret || !bt || !bt->root_idx || !start || !count) {
+		pr_err("live tracepoint test: tree not exported or empty (ret=%d)\n", ret);
+		return ret ? ret : -ENODATA;
+	}
+
+	/* 0. Forward validation: each registered tracepoint resolves by name */
+	for (i = 0; i < count; i++) {
+		struct tracepoint *tp = tracepoint_ptr_deref(&start[i]);
+		struct tracepoint *found;
+
+		found = tracepoint_find(tp->name);
+		if (found != tp) {
+			if (errs < 5)
+				pr_err("tracepoint match error slot %zu name=%s: exp=%p found=%p\n",
+				       i, tp->name, tp, found);
+			errs++;
+		}
+	}
+
+	/* 1. Negative probe */
+	if (tracepoint_find("non_existent_tracepoint_99999") != NULL) {
+		pr_err("tracepoint negative probe false positive\n");
+		errs++;
+	}
+
+	if (errs) {
+		pr_err("live tracepoint test: FAIL (%zu errors over %zu entries)\n", errs, count);
+		return -EINVAL;
+	}
+
+	pr_info("live tracepoint test (%zu entries, height %u, %u nodes): PASS\n",
+		count, bt->height, bt->node_count);
+	return 0;
+}
+
+static void bench_live_tracepoint(unsigned int num_lookups_req)
+{
+	struct bonsai_tree *bt_live = NULL;
+	tracepoint_ptr_t *start = NULL;
+	size_t count = 0, i;
+	ktime_t t0, t1;
+	u64 lin_seq_ns, bt_seq_ns;
+	u64 lin_rnd_ns, bt_rnd_ns;
+	const char **rnd_names;
+	void *sink = NULL;
+	unsigned int lookups = num_lookups_req ? num_lookups_req : 500000;
+	unsigned int lin_lookups = min_t(unsigned int, lookups, 2000);
+	int ret;
+
+	ret = tracepoint_export_bonsai_tree(&bt_live, &start, &count);
+	if (ret || !bt_live || !bt_live->root_idx || !start || !count)
+		return;
+
+	rnd_names = kmalloc_array(1024, sizeof(*rnd_names), GFP_KERNEL);
+	if (!rnd_names)
+		return;
+
+	for (i = 0; i < 1024; i++) {
+		unsigned int idx = get_random_u32_below(count);
+		rnd_names[i] = tracepoint_ptr_deref(&start[idx])->name;
+	}
+
+	/* 0. Sequential Lookup Benchmark: Linear Scan vs Bonsai */
+	t0 = ktime_get();
+	for (i = 0; i < lin_lookups; i++) {
+		const char *target = tracepoint_ptr_deref(&start[i % count])->name;
+		size_t j;
+		for (j = 0; j < count; j++) {
+			struct tracepoint *tp = tracepoint_ptr_deref(&start[j]);
+			if (strcmp(tp->name, target) == 0) {
+				sink = tp;
+				break;
+			}
+		}
+		OPTIMIZER_HIDE_VAR(sink);
+	}
+	t1 = ktime_get();
+	lin_seq_ns = ktime_to_ns(ktime_sub(t1, t0));
+
+	t0 = ktime_get();
+	for (i = 0; i < lookups; i++) {
+		const char *target = tracepoint_ptr_deref(&start[i % count])->name;
+		sink = tracepoint_find(target);
+		OPTIMIZER_HIDE_VAR(sink);
+	}
+	t1 = ktime_get();
+	bt_seq_ns = ktime_to_ns(ktime_sub(t1, t0));
+
+	/* 1. Random Lookup Benchmark: Linear Scan vs Bonsai */
+	t0 = ktime_get();
+	for (i = 0; i < lin_lookups; i++) {
+		const char *target = rnd_names[i & 1023];
+		size_t j;
+		for (j = 0; j < count; j++) {
+			struct tracepoint *tp = tracepoint_ptr_deref(&start[j]);
+			if (strcmp(tp->name, target) == 0) {
+				sink = tp;
+				break;
+			}
+		}
+		OPTIMIZER_HIDE_VAR(sink);
+	}
+	t1 = ktime_get();
+	lin_rnd_ns = ktime_to_ns(ktime_sub(t1, t0));
+
+	t0 = ktime_get();
+	for (i = 0; i < lookups; i++) {
+		const char *target = rnd_names[i & 1023];
+		sink = tracepoint_find(target);
+		OPTIMIZER_HIDE_VAR(sink);
+	}
+	t1 = ktime_get();
+	bt_rnd_ns = ktime_to_ns(ktime_sub(t1, t0));
+
+	kfree(rnd_names);
+
+	pr_info("=== Live Tracepoint Lookup Benchmark (%zu entries, %u lookups) ===\n",
+		count, lookups);
+	pr_info("  Memory   : Flat=%zu B | Bonsai=%zu B (nodes=%u, h=%u)\n",
+		count * sizeof(tracepoint_ptr_t),
+		(size_t)bt_live->node_count * BONSAI_NODE_SIZE,
+		bt_live->node_count, bt_live->height);
+	pr_info("  Seq Look : Linear=%llu ns/op | Bonsai=%llu ns/op\n",
+		lin_seq_ns / lin_lookups, bt_seq_ns / lookups);
+	pr_info("  Rnd Look : Linear=%llu ns/op | Bonsai=%llu ns/op\n",
+		lin_rnd_ns / lin_lookups, bt_rnd_ns / lookups);
+}
+
 static const unsigned int scale_steps[] = {
 	10, 50, 250, 1000, 4000, 8192, 16384
 };
@@ -1686,6 +1823,8 @@ static int run_live_tests(void)
 		failures++;
 	if (test_bonsai_live_mod_tree())
 		failures++;
+	if (test_bonsai_live_tracepoint())
+		failures++;
 	return failures;
 }
 
@@ -1715,6 +1854,7 @@ static void run_benchmarks(void)
 	bench_live_extable(num_lookups);
 	bench_live_jump_label(num_lookups);
 	bench_live_mod_tree(num_lookups);
+	bench_live_tracepoint(num_lookups);
 	for (i = 0; i < ARRAY_SIZE(scale_steps); i++) {
 		if (scale_steps[i] > max_scale)
 			break;

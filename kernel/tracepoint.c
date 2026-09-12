@@ -14,6 +14,9 @@
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
 #include <linux/static_key.h>
+#include <linux/stringhash.h>
+#include <linux/sort.h>
+#include <linux/bonsai_tree.h>
 
 enum tp_func_state {
 	TP_FUNC_0,
@@ -755,6 +758,120 @@ void for_each_kernel_tracepoint(void (*fct)(struct tracepoint *tp, void *priv),
 		__stop___tracepoints_ptrs, fct, priv);
 }
 EXPORT_SYMBOL_GPL(for_each_kernel_tracepoint);
+
+static struct bonsai_tree main_tp_tree;
+
+static unsigned long tracepoint_hash(const char *name)
+{
+	size_t len = strlen(name);
+	u32 h1 = jhash(name, len, 0xdeadbeef);
+	u32 h2 = jhash(name, len, 0x9e3779b9);
+
+	return ((unsigned long)h1 << 32) | h2;
+}
+
+struct tp_hash_entry {
+	unsigned long hash;
+	struct tracepoint *tp;
+};
+
+static int tp_hash_cmp(const void *a, const void *b)
+{
+	const struct tp_hash_entry *ea = a;
+	const struct tp_hash_entry *eb = b;
+
+	if (ea->hash < eb->hash)
+		return -1;
+	if (ea->hash > eb->hash)
+		return 1;
+	return 0;
+}
+
+static int __init tracepoint_bonsai_init(void)
+{
+	size_t count = __stop___tracepoints_ptrs - __start___tracepoints_ptrs;
+	struct tp_hash_entry *table;
+	size_t i;
+	int ret;
+
+	if (!count)
+		return 0;
+
+	table = kmalloc_array(count, sizeof(*table), GFP_KERNEL);
+	if (!table)
+		return -ENOMEM;
+
+	for (i = 0; i < count; i++) {
+		table[i].tp = tracepoint_ptr_deref(&__start___tracepoints_ptrs[i]);
+		table[i].hash = tracepoint_hash(table[i].tp->name);
+	}
+
+	sort(table, count, sizeof(*table), tp_hash_cmp, NULL);
+
+	bonsai_init_hint(&main_tp_tree, count, GFP_KERNEL);
+
+	for (i = 0; i < count; i++) {
+		ret = bonsai_store(&main_tp_tree, table[i].hash, table[i].tp, GFP_KERNEL);
+		if (ret) {
+			pr_warn("tracepoint: bonsai ingestion failed (%d), using linear scan\n", ret);
+			bonsai_destroy(&main_tp_tree);
+			kfree(table);
+			return ret;
+		}
+	}
+
+	bonsai_seal(&main_tp_tree);
+	kfree(table);
+
+	pr_info("tracepoint: indexed %zu core tracepoints in Bonsai Tree (height %u, %u nodes)\n",
+		count, main_tp_tree.height, main_tp_tree.node_count);
+	return 0;
+}
+core_initcall(tracepoint_bonsai_init);
+
+/**
+ * tracepoint_find - find a kernel tracepoint by name
+ * @name: tracepoint name
+ *
+ * Performs O(1) lockless lookup of kernel tracepoints by name hash.
+ * Returns the tracepoint if found, NULL otherwise.
+ */
+struct tracepoint *tracepoint_find(const char *name)
+{
+	unsigned long hash;
+	struct tracepoint *tp;
+
+	if (!name)
+		return NULL;
+
+	if (likely(main_tp_tree.root_idx)) {
+		hash = tracepoint_hash(name);
+		tp = bonsai_find(&main_tp_tree, hash);
+		if (tp && strcmp(tp->name, name) == 0)
+			return tp;
+	}
+
+	return NULL;
+}
+EXPORT_SYMBOL_GPL(tracepoint_find);
+
+#if IS_ENABLED(CONFIG_TEST_BONSAI_TREE)
+int tracepoint_export_bonsai_tree(struct bonsai_tree **bt,
+				  tracepoint_ptr_t **start,
+				  size_t *count)
+{
+	if (!main_tp_tree.root_idx)
+		return -ENOENT;
+	if (bt)
+		*bt = &main_tp_tree;
+	if (start)
+		*start = __start___tracepoints_ptrs;
+	if (count)
+		*count = __stop___tracepoints_ptrs - __start___tracepoints_ptrs;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(tracepoint_export_bonsai_tree);
+#endif
 
 #ifdef CONFIG_HAVE_SYSCALL_TRACEPOINTS
 
