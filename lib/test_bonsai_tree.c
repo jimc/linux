@@ -1293,6 +1293,100 @@ static void bench_live_jump_label(unsigned int num_lookups_req)
 		lin_rnd_ns / lin_lookups, mt_rnd_ns / lookups, bt_rnd_ns / lookups);
 }
 
+static int test_bonsai_live_mod_tree(void)
+{
+#if defined(CONFIG_MODULES) && defined(MODULE)
+	struct module *mod;
+	int errs = 0;
+
+	/* 0. Query address inside test_bonsai_tree */
+	mod = __module_address((unsigned long)&test_bonsai_live_mod_tree);
+	if (mod != THIS_MODULE) {
+		pr_err("live mod_tree test: &test_bonsai_live_mod_tree resolved to %p, expected %p (%s)\n",
+		       mod, THIS_MODULE, THIS_MODULE->name);
+		errs++;
+	}
+
+	/* 1. Query text address */
+	mod = __module_text_address((unsigned long)&test_bonsai_live_mod_tree);
+	if (mod != THIS_MODULE) {
+		pr_err("live mod_tree test: text_addr resolved to %p, expected %p\n",
+		       mod, THIS_MODULE);
+		errs++;
+	}
+
+	/* 2. Verify all memory segments */
+	for_each_mod_mem_type(type) {
+		struct module_memory *mem = &THIS_MODULE->mem[type];
+
+		if (mem->size) {
+			unsigned long s = (unsigned long)mem->base;
+			unsigned long e = s + mem->size - 1;
+			unsigned long mid = s + mem->size / 2;
+
+			if (__module_address(s) != THIS_MODULE) {
+				pr_err("live mod_tree test: start 0x%lx not matched for mem type %d\n",
+				       s, type);
+				errs++;
+			}
+			if (__module_address(e) != THIS_MODULE) {
+				pr_err("live mod_tree test: end 0x%lx not matched for mem type %d\n",
+				       e, type);
+				errs++;
+			}
+			if (__module_address(mid) != THIS_MODULE) {
+				pr_err("live mod_tree test: mid 0x%lx not matched for mem type %d\n",
+				       mid, type);
+				errs++;
+			}
+		}
+	}
+
+	/* 3. Negative probe: address immediately before module text base */
+	if (THIS_MODULE->mem[MOD_TEXT].size) {
+		unsigned long s = (unsigned long)THIS_MODULE->mem[MOD_TEXT].base;
+		struct module *neg = __module_address(s - 1);
+
+		if (neg == THIS_MODULE) {
+			pr_err("live mod_tree test: negative probe 0x%lx false positive\n", s - 1);
+			errs++;
+		}
+	}
+
+	if (errs) {
+		pr_err("live mod_tree test: FAIL (%d errors)\n", errs);
+		return -EINVAL;
+	}
+
+	pr_info("live mod_tree test: PASS\n");
+#endif
+	return 0;
+}
+
+static void bench_live_mod_tree(unsigned int num_lookups_req)
+{
+#if defined(CONFIG_MODULES) && defined(MODULE)
+	unsigned int lookups = num_lookups_req ? num_lookups_req : 500000;
+	ktime_t t0, t1;
+	u64 bt_ns;
+	unsigned int i;
+	unsigned long addr = (unsigned long)&test_bonsai_live_mod_tree;
+	void *sink = NULL;
+
+	t0 = ktime_get();
+	for (i = 0; i < lookups; i++) {
+		sink = __module_address(addr);
+		OPTIMIZER_HIDE_VAR(sink);
+	}
+	t1 = ktime_get();
+	bt_ns = ktime_to_ns(ktime_sub(t1, t0));
+
+	pr_info("=== Live Module Tree Lookup Benchmark (%u lookups) ===\n", lookups);
+	pr_info("  Lookup latency : Bonsai = %llu ns/op (mod=%s)\n",
+		bt_ns / lookups, THIS_MODULE->name);
+#endif
+}
+
 static const unsigned int scale_steps[] = {
 	10, 50, 250, 1000, 4000, 8192, 16384
 };
@@ -1590,6 +1684,8 @@ static int run_live_tests(void)
 		failures++;
 	if (test_bonsai_live_jump_label())
 		failures++;
+	if (test_bonsai_live_mod_tree())
+		failures++;
 	return failures;
 }
 
@@ -1618,6 +1714,7 @@ static void run_benchmarks(void)
 		max_scale, num_lookups);
 	bench_live_extable(num_lookups);
 	bench_live_jump_label(num_lookups);
+	bench_live_mod_tree(num_lookups);
 	for (i = 0; i < ARRAY_SIZE(scale_steps); i++) {
 		if (scale_steps[i] > max_scale)
 			break;
@@ -1720,6 +1817,11 @@ static int __init test_bonsai_init(void)
 	if (do_bench)
 		run_benchmarks();
 
+	if (failures) {
+		pr_err("Test harness finished with %d failures\n", failures);
+		return -EINVAL;
+	}
+
 	if (debugfs_initialized()) {
 		struct dentry *parent = debugfs_lookup("dynamic_debug", NULL);
 
@@ -1734,11 +1836,6 @@ static int __init test_bonsai_init(void)
 			debugfs_create_file("bench_all", 0644, test_bonsai_debugfs_dir,
 					    &bench_stats_bt, &test_bench_all_fops);
 		}
-	}
-
-	if (failures) {
-		pr_err("Test harness finished with %d failures\n", failures);
-		return -EINVAL;
 	}
 
 	pr_info("All tests passed successfully.\n");

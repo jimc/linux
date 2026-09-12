@@ -290,7 +290,8 @@ static inline void module_decompress_cleanup(struct load_info *info)
 
 struct mod_tree_root {
 #ifdef CONFIG_MODULES_TREE_LOOKUP
-	struct latch_tree_root root;
+	seqcount_latch_t seq;
+	struct bonsai_tree tree[2];
 #endif
 	unsigned long addr_min;
 	unsigned long addr_max;

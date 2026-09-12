@@ -3930,6 +3930,7 @@ lookup:
 	}
 	return mod;
 }
+EXPORT_SYMBOL_GPL(__module_address);
 
 /**
  * is_module_text_address() - is this address inside module code?
@@ -3944,6 +3945,7 @@ bool is_module_text_address(unsigned long addr)
 	guard(rcu)();
 	return __module_text_address(addr) != NULL;
 }
+EXPORT_SYMBOL_GPL(is_module_text_address);
 
 void module_for_each_mod(int(*func)(struct module *mod, void *data), void *data)
 {
@@ -3976,6 +3978,7 @@ struct module *__module_text_address(unsigned long addr)
 	}
 	return mod;
 }
+EXPORT_SYMBOL_GPL(__module_text_address);
 
 /* Don't grab lock, we're oopsing. */
 void print_modules(void)
