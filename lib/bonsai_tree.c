@@ -206,10 +206,10 @@ const char *bonsai_copy_string_pool(struct bonsai_tree *bt, const char *src, siz
 }
 EXPORT_SYMBOL_GPL(bonsai_copy_string_pool);
 
-static u8 bonsai_propagate_meta(struct bonsai_tree *bt, u16 node_idx)
+static u16 bonsai_propagate_meta(struct bonsai_tree *bt, u16 node_idx)
 {
 	union bonsai_node *node = bonsai_node_at(bt, node_idx);
-	u8 mask = 0;
+	u16 mask = 0;
 	int i, num_children;
 
 	if (!node)
@@ -621,7 +621,7 @@ int bonsai_store_range(struct bonsai_tree *bt, unsigned long first,
 	int ret, split_mid, i, d;
 	u16 insert_child_idx;
 	unsigned long insert_pivot;
-	u8 insert_tag_mask = 0;
+	u16 insert_tag_mask = 0;
 
 	if (!bt || WARN_ON_ONCE(bt->is_sealed))
 		return -EPERM;
@@ -815,7 +815,7 @@ int bonsai_store_range(struct bonsai_tree *bt, unsigned long first,
 		int total_pivots = old_pivots + 1;
 		int mid = total_pivots / 2;
 		int r_pivots = total_pivots - 1 - mid;
-		u8 mask_node = 0, mask_new = 0;
+		u16 mask_node = 0, mask_new = 0;
 		unsigned long sep_pivot;
 		enum bonsai_node_type b_type = bt->is_u16
 			? BONSAI_TYPE_BRANCH_16 : BONSAI_TYPE_BRANCH_8;

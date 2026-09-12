@@ -81,8 +81,8 @@ enum bonsai_node_type {
 struct bonsai_meta {
 	u8 num_pivots:5;	/* Bits 0..4: active pivot count (0..31) */
 	u8 node_type:3;		/* Bits 5..7: BONSAI_TYPE_LEAF / BRANCH_8 / BRANCH_16 */
-	u8 tag_mask;		/* Bitmask of tags present in this node/subtree */
-	u16 line_floor;		/* Lowest line number in this node/subtree */
+	u8 _pad;
+	u16 tag_mask;		/* 16-bit bitmask of tags present in this node/subtree */
 	u32 class_mask;		/* Bitmask of class_ids present in this node/subtree */
 };
 
