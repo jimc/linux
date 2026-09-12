@@ -147,34 +147,34 @@ static_assert(offsetof(struct bonsai_leaf, meta) == 0);
 #define BONSAI_SLAB_SIZE	(BONSAI_NODES_PER_SLAB * sizeof(union bonsai_node))
 #define BONSAI_MAX_NODE_SLABS	64
 
-struct bonsai_val_slab {
-	struct bonsai_val_slab *next;
-	size_t size;
-	size_t used;
-	char data[] __aligned(8);
-};
-
 /*
- * Potted Bonsai Tree Root
+ * Potted Bonsai Tree Root (64-byte 1-cacheline SBO descriptor with 2 inline slabs)
+ * Bi-directional bump allocation: nodes grow forward, data grows backward.
  */
 struct bonsai_tree {
-	/* Array of node slabs (slab0 dynamically doubles up to 4 KiB) */
-	void *node_slabs[BONSAI_MAX_NODE_SLABS];
-	struct bonsai_val_slab *val_slabs;      /* Linked value/string slabs */
+	void **node_slabs;                      /* Points to inline_slabs or dynamic array */
 	u8 num_node_slabs;                      /* Active node slabs count */
-	u8 num_val_slabs;                       /* Active value slabs count */
-	u8 slab0_cap_nodes;                     /* Cap of slab0 (1..16) */
+	u8 cap_node_slabs;                      /* Allocated node slabs capacity */
+	u8 slab0_cap_nodes;                     /* Cap of slab0 (1..64) */
 	u8 height;                              /* 0=empty, 1=leaf, 2=branch */
 	u16 root_idx;                           /* 1-based root index */
 	bool is_u16;                            /* False=u8, True=u16 */
 	bool is_sealed;                         /* True=frozen/read-only */
 	u32 seal_crc;                           /* CRC-32 checksum of sealed slabs */
-	u32 val_bytes_used;                     /* Total bytes in value slabs */
+	u32 val_bytes_used;                     /* Total data/string payload bytes */
 	unsigned int node_count;                /* Total active nodes */
+	unsigned int data_tail_off;             /* Data bump offset in active slab */
 	unsigned long entry_count;              /* Total range entries */
+	void *inline_slabs[2];                  /* Inline 2-slab buffer (128 nodes = 32 KiB) */
+	u8 cur_data_slab;                       /* Active data allocation slab index */
+	u8 _pad[7];                             /* Padding to exactly 64 bytes */
 };
 
-#define BONSAI_TREE_INIT { { NULL }, NULL, 0, 0, 0, 0, 0, false, false, 0, 0, 0, 0 }
+#if defined(CONFIG_64BIT) && !defined(BUILD_VDSO32_64)
+static_assert(sizeof(struct bonsai_tree) == 64);
+#endif
+
+#define BONSAI_TREE_INIT { NULL, 0, 2, 0, 0, 0, false, false, 0, 0, 0, 0, 0, { NULL, NULL }, 0, { 0 } }
 
 /* Core Lifecycle API */
 void bonsai_init(struct bonsai_tree *bt);
@@ -207,6 +207,7 @@ int maple_to_bonsai(struct maple_tree *mt, struct bonsai_tree *bt, gfp_t gfp);
 static inline union bonsai_node *bonsai_node_at(const struct bonsai_tree *bt, u16 idx)
 {
 	unsigned int slab, offset;
+	void * const *slabs;
 
 	if (!idx || !bt)
 		return NULL;
@@ -214,26 +215,38 @@ static inline union bonsai_node *bonsai_node_at(const struct bonsai_tree *bt, u1
 	slab = (idx - 1) >> BONSAI_SLAB_SHIFT;
 	offset = (idx - 1) & BONSAI_SLAB_MASK;
 
-	if (slab >= bt->num_node_slabs || !bt->node_slabs[slab])
+	if (slab >= bt->num_node_slabs)
+		return NULL;
+
+	slabs = bt->node_slabs ? bt->node_slabs : (void * const *)bt->inline_slabs;
+	if (!slabs || !slabs[slab])
 		return NULL;
 
 	if (slab == 0 && offset >= bt->slab0_cap_nodes)
 		return NULL;
 
-	return (union bonsai_node *)((char *)bt->node_slabs[slab] + offset * BONSAI_NODE_SIZE);
+	return (union bonsai_node *)((char *)slabs[slab] + offset * BONSAI_NODE_SIZE);
 }
 
 static inline u16 bonsai_node_idx(const struct bonsai_tree *bt, const union bonsai_node *node)
 {
 	unsigned int slab;
+	void * const *slabs;
 
 	if (!node || !bt)
 		return 0;
 
+	slabs = bt->node_slabs ? bt->node_slabs : (void * const *)bt->inline_slabs;
+	if (!slabs)
+		return 0;
+
 	for (slab = 0; slab < bt->num_node_slabs; slab++) {
-		const char *base = (const char *)bt->node_slabs[slab];
+		const char *base = (const char *)slabs[slab];
 		const char *ptr = (const char *)node;
 		size_t slab_size;
+
+		if (!base)
+			continue;
 
 		slab_size = (slab == 0)
 			? ((size_t)bt->slab0_cap_nodes * BONSAI_NODE_SIZE)

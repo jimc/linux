@@ -622,6 +622,11 @@ static int test_bonsai_clone(void)
 
 		bonsai_store_range(orig, s, e, val, GFP_KERNEL);
 	}
+	const char *str = bonsai_copy_string_pool(orig, "unified_bi_directional_payload", 31, GFP_KERNEL);
+	if (!str || strcmp(str, "unified_bi_directional_payload") != 0) {
+		pr_err("bonsai clone test: bonsai_copy_string_pool() failed\n");
+		errs++;
+	}
 	bonsai_seal(orig);
 
 	if (!bonsai_verify_crc(orig)) {
@@ -642,6 +647,18 @@ static int test_bonsai_clone(void)
 	if (orig->seal_crc != clone->seal_crc || !orig->seal_crc) {
 		pr_err("bonsai clone test: seal_crc mismatch (orig=0x%08x clone=0x%08x)\n",
 		       orig->seal_crc, clone->seal_crc);
+		errs++;
+	}
+
+	if (clone->val_bytes_used != orig->val_bytes_used || !clone->val_bytes_used) {
+		pr_err("bonsai clone test: val_bytes_used mismatch (orig=%u clone=%u)\n",
+		       orig->val_bytes_used, clone->val_bytes_used);
+		errs++;
+	}
+
+	const char *clone_str = (const char *)clone->node_slabs[clone->cur_data_slab] + clone->data_tail_off;
+	if (strcmp(clone_str, "unified_bi_directional_payload") != 0) {
+		pr_err("bonsai clone test: cloned string content mismatch (%s)\n", clone_str);
 		errs++;
 	}
 

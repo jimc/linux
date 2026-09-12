@@ -21,6 +21,13 @@ static union bonsai_node *bonsai_alloc_node(struct bonsai_tree *bt,
 	union bonsai_node *node;
 	unsigned int slab, offset;
 
+	if (!bt->node_slabs) {
+		bt->inline_slabs[0] = NULL;
+		bt->inline_slabs[1] = NULL;
+		bt->node_slabs = bt->inline_slabs;
+		bt->cap_node_slabs = 2;
+	}
+
 	/* Slab 0 dynamic geometric doubling (1 -> 2 -> 4 -> 8 -> 16 nodes = 4 KiB) */
 	if (bt->node_count < bt->slab0_cap_nodes) {
 		node = (union bonsai_node *)((char *)bt->node_slabs[0] +
@@ -59,13 +66,33 @@ static union bonsai_node *bonsai_alloc_node(struct bonsai_tree *bt,
 		return node;
 	}
 
-	/* Beyond Slab 0: Fixed 4 KiB block-appended slabs (for large trees) */
+	/* Beyond Slab 0: Fixed 16 KiB block-appended slabs (for large trees) */
 	slab = bt->node_count >> BONSAI_SLAB_SHIFT;
 	offset = bt->node_count & BONSAI_SLAB_MASK;
 
 	if (slab >= bt->num_node_slabs) {
 		if (slab >= BONSAI_MAX_NODE_SLABS)
 			return NULL;
+
+		if (slab >= bt->cap_node_slabs) {
+			unsigned int new_cap = max_t(unsigned int, slab + 1, bt->cap_node_slabs * 2);
+			void **new_slabs;
+
+			if (new_cap > BONSAI_MAX_NODE_SLABS)
+				new_cap = BONSAI_MAX_NODE_SLABS;
+
+			new_slabs = kmalloc_array(new_cap, sizeof(void *), gfp);
+			if (!new_slabs)
+				return NULL;
+
+			memcpy(new_slabs, bt->node_slabs, bt->num_node_slabs * sizeof(void *));
+			if (bt->node_slabs != bt->inline_slabs)
+				kfree(bt->node_slabs);
+
+			bt->node_slabs = new_slabs;
+			bt->cap_node_slabs = new_cap;
+		}
+
 		bt->node_slabs[slab] = kmalloc(BONSAI_SLAB_SIZE, gfp);
 		if (!bt->node_slabs[slab])
 			return NULL;
@@ -81,36 +108,37 @@ static union bonsai_node *bonsai_alloc_node(struct bonsai_tree *bt,
 
 void bonsai_init(struct bonsai_tree *bt)
 {
-	struct bonsai_val_slab *vslab;
 	int i;
 
 	if (!bt)
 		return;
 
-	for (i = 0; i < bt->num_node_slabs; i++) {
-		kfree(bt->node_slabs[i]);
-		bt->node_slabs[i] = NULL;
+	if (bt->node_slabs) {
+		for (i = 0; i < bt->num_node_slabs; i++) {
+			kfree(bt->node_slabs[i]);
+			bt->node_slabs[i] = NULL;
+		}
+		if (bt->node_slabs != bt->inline_slabs)
+			kfree(bt->node_slabs);
 	}
 
-	vslab = bt->val_slabs;
-	while (vslab) {
-		struct bonsai_val_slab *next = vslab->next;
-
-		kfree(vslab);
-		vslab = next;
-	}
-
-	bt->val_slabs = NULL;
+	bt->inline_slabs[0] = NULL;
+	bt->inline_slabs[1] = NULL;
+	bt->node_slabs = bt->inline_slabs;
 	bt->num_node_slabs = 0;
-	bt->num_val_slabs = 0;
+	bt->cap_node_slabs = 2;
 	bt->slab0_cap_nodes = 0;
 	bt->val_bytes_used = 0;
 	bt->root_idx = 0;
 	bt->height = 0;
 	bt->node_count = 0;
+	bt->data_tail_off = 0;
+	bt->cur_data_slab = 0;
 	bt->entry_count = 0;
 	bt->is_u16 = false;
 	bt->is_sealed = false;
+	bt->seal_crc = 0;
+	memset(bt->_pad, 0, sizeof(bt->_pad));
 }
 EXPORT_SYMBOL_GPL(bonsai_init);
 
@@ -141,9 +169,23 @@ void bonsai_init_hint(struct bonsai_tree *bt, unsigned int item_count_hint, gfp_
 			bt->slab0_cap_nodes = cap;
 			bt->num_node_slabs = 1;
 		}
+	} else if (approx_nodes <= 2 * BONSAI_NODES_PER_SLAB) {
+		bt->slab0_cap_nodes = BONSAI_NODES_PER_SLAB;
+		bt->node_slabs[0] = kmalloc(BONSAI_SLAB_SIZE, gfp);
+		bt->node_slabs[1] = kmalloc(BONSAI_SLAB_SIZE, gfp);
+		if (bt->node_slabs[0] && bt->node_slabs[1])
+			bt->num_node_slabs = 2;
+		else if (bt->node_slabs[0])
+			bt->num_node_slabs = 1;
 	} else {
 		num_slabs = min_t(unsigned int, BONSAI_MAX_NODE_SLABS,
 				  (approx_nodes + BONSAI_NODES_PER_SLAB - 1) / BONSAI_NODES_PER_SLAB);
+		bt->node_slabs = kmalloc_array(num_slabs, sizeof(void *), gfp);
+		if (!bt->node_slabs) {
+			bt->node_slabs = bt->inline_slabs;
+			return;
+		}
+		bt->cap_node_slabs = num_slabs;
 		bt->slab0_cap_nodes = BONSAI_NODES_PER_SLAB;
 		for (i = 0; i < num_slabs; i++) {
 			bt->node_slabs[i] = kmalloc(BONSAI_SLAB_SIZE, gfp);
@@ -163,35 +205,93 @@ EXPORT_SYMBOL_GPL(bonsai_destroy);
 
 void *bonsai_alloc_val_space(struct bonsai_tree *bt, size_t len, gfp_t gfp)
 {
-	struct bonsai_val_slab *slab;
-	void *buf;
+	unsigned int slab;
+	size_t slab_cap, node_bytes;
 
 	if (!bt || !len)
 		return NULL;
 
 	len = ALIGN(len, 8);
 
-	slab = bt->val_slabs;
-	if (!slab || slab->used + len > slab->size) {
-		size_t slab_cap = max_t(size_t, BONSAI_SLAB_SIZE, len);
-		struct bonsai_val_slab *new_slab;
-
-		new_slab = kmalloc(sizeof(*new_slab) + slab_cap, gfp);
-		if (!new_slab)
-			return NULL;
-
-		new_slab->size = slab_cap;
-		new_slab->used = 0;
-		new_slab->next = bt->val_slabs;
-		bt->val_slabs = new_slab;
-		bt->num_val_slabs++;
-		slab = new_slab;
+	if (!bt->node_slabs) {
+		bt->inline_slabs[0] = NULL;
+		bt->inline_slabs[1] = NULL;
+		bt->node_slabs = bt->inline_slabs;
+		bt->cap_node_slabs = 2;
 	}
 
-	buf = slab->data + slab->used;
-	slab->used += len;
+	/* Ensure slab0 is allocated at full capacity if storing values */
+	if (bt->num_node_slabs == 0) {
+		bt->node_slabs[0] = kmalloc(BONSAI_SLAB_SIZE, gfp);
+		if (!bt->node_slabs[0])
+			return NULL;
+		bt->slab0_cap_nodes = BONSAI_NODES_PER_SLAB;
+		bt->num_node_slabs = 1;
+		bt->cur_data_slab = 0;
+		bt->data_tail_off = BONSAI_SLAB_SIZE;
+	} else if (bt->num_node_slabs == 1 && bt->slab0_cap_nodes < BONSAI_NODES_PER_SLAB) {
+		void *full_slab = kmalloc(BONSAI_SLAB_SIZE, gfp);
+
+		if (!full_slab)
+			return NULL;
+		memcpy(full_slab, bt->node_slabs[0], bt->node_count * BONSAI_NODE_SIZE);
+		kfree(bt->node_slabs[0]);
+		bt->node_slabs[0] = full_slab;
+		bt->slab0_cap_nodes = BONSAI_NODES_PER_SLAB;
+		bt->cur_data_slab = 0;
+		bt->data_tail_off = BONSAI_SLAB_SIZE;
+	}
+
+	slab = bt->cur_data_slab;
+	slab_cap = (slab == 0) ? ((size_t)bt->slab0_cap_nodes * BONSAI_NODE_SIZE) : BONSAI_SLAB_SIZE;
+	node_bytes = (slab == (bt->node_count >> BONSAI_SLAB_SHIFT))
+		? ((bt->node_count & BONSAI_SLAB_MASK) * BONSAI_NODE_SIZE)
+		: ((slab < (bt->node_count >> BONSAI_SLAB_SHIFT)) ? BONSAI_SLAB_SIZE : 0);
+
+	if (!bt->data_tail_off)
+		bt->data_tail_off = slab_cap;
+
+	if (bt->data_tail_off >= node_bytes + len) {
+		bt->data_tail_off -= len;
+		bt->val_bytes_used += len;
+		return (char *)bt->node_slabs[slab] + bt->data_tail_off;
+	}
+
+	/* Current slab full for data, advance to next slab */
+	slab++;
+	if (slab >= BONSAI_MAX_NODE_SLABS)
+		return NULL;
+
+	if (slab >= bt->num_node_slabs) {
+		if (slab >= bt->cap_node_slabs) {
+			unsigned int new_cap = max_t(unsigned int, slab + 1, bt->cap_node_slabs * 2);
+			void **new_slabs;
+
+			if (new_cap > BONSAI_MAX_NODE_SLABS)
+				new_cap = BONSAI_MAX_NODE_SLABS;
+
+			new_slabs = kmalloc_array(new_cap, sizeof(void *), gfp);
+			if (!new_slabs)
+				return NULL;
+
+			memcpy(new_slabs, bt->node_slabs, bt->num_node_slabs * sizeof(void *));
+			if (bt->node_slabs != bt->inline_slabs)
+				kfree(bt->node_slabs);
+
+			bt->node_slabs = new_slabs;
+			bt->cap_node_slabs = new_cap;
+		}
+
+		bt->node_slabs[slab] = kmalloc(BONSAI_SLAB_SIZE, gfp);
+		if (!bt->node_slabs[slab])
+			return NULL;
+		bt->num_node_slabs = slab + 1;
+	}
+
+	bt->cur_data_slab = slab;
+	bt->data_tail_off = BONSAI_SLAB_SIZE - len;
 	bt->val_bytes_used += len;
-	return buf;
+	return (char *)bt->node_slabs[slab] + bt->data_tail_off;
 }
 EXPORT_SYMBOL_GPL(bonsai_alloc_val_space);
 
@@ -249,9 +349,9 @@ void bonsai_seal(struct bonsai_tree *bt)
 	if (bt->root_idx)
 		bonsai_propagate_meta(bt, bt->root_idx);
 
-	/* Shrink-to-fit: trim over-allocated slab0 tail back to exact node bytes */
-	if (bt->num_node_slabs == 1 && bt->node_count < bt->slab0_cap_nodes &&
-	    bt->node_count > 0) {
+	/* Shrink-to-fit: trim over-allocated slab0 tail back to exact node bytes if no values */
+	if (bt->num_node_slabs == 1 && !bt->val_bytes_used &&
+	    bt->node_count < bt->slab0_cap_nodes && bt->node_count > 0) {
 		void *tight = krealloc(bt->node_slabs[0],
 				       bt->node_count * BONSAI_NODE_SIZE,
 				       GFP_KERNEL);
@@ -259,6 +359,19 @@ void bonsai_seal(struct bonsai_tree *bt)
 		if (tight) {
 			bt->node_slabs[0] = tight;
 			bt->slab0_cap_nodes = bt->node_count;
+		}
+	}
+
+	/* Shrink slab pointer array if dynamically allocated */
+	if (bt->node_slabs != bt->inline_slabs && bt->num_node_slabs < bt->cap_node_slabs) {
+		void **tight_slabs = krealloc_array(bt->node_slabs,
+						    bt->num_node_slabs,
+						    sizeof(void *),
+						    GFP_KERNEL);
+
+		if (tight_slabs) {
+			bt->node_slabs = tight_slabs;
+			bt->cap_node_slabs = bt->num_node_slabs;
 		}
 	}
 
@@ -270,27 +383,25 @@ u32 bonsai_calc_crc(const struct bonsai_tree *bt)
 {
 	u32 crc = ~0U;
 	unsigned int s;
-	struct bonsai_val_slab *vs;
+	void * const *slabs;
 
 	if (!bt || !bt->root_idx || !bt->node_count)
 		return 0;
 
-	/* 0. CRC over all active node slabs */
+	slabs = bt->node_slabs ? bt->node_slabs : (void * const *)bt->inline_slabs;
+	if (!slabs)
+		return 0;
+
+	/* 0. CRC over all active unified node/data slabs */
 	for (s = 0; s < bt->num_node_slabs; s++) {
-		if (!bt->node_slabs[s])
+		if (!slabs[s])
 			continue;
 
 		size_t slab_size = (s == 0)
 			? ((size_t)bt->slab0_cap_nodes * BONSAI_NODE_SIZE)
 			: BONSAI_SLAB_SIZE;
 
-		crc = crc32_le(crc, (const unsigned char *)bt->node_slabs[s], slab_size);
-	}
-
-	/* 1. CRC over value/string slabs */
-	for (vs = bt->val_slabs; vs; vs = vs->next) {
-		if (vs->used)
-			crc = crc32_le(crc, (const unsigned char *)vs->data, vs->used);
+		crc = crc32_le(crc, (const unsigned char *)slabs[s], slab_size);
 	}
 
 	return crc ^ ~0U;
@@ -309,7 +420,6 @@ EXPORT_SYMBOL_GPL(bonsai_verify_crc);
 int bonsai_clone(const struct bonsai_tree *src, struct bonsai_tree *dst, gfp_t gfp)
 {
 	unsigned int i;
-	struct bonsai_val_slab *vslab, **tail_ptr;
 
 	if (!src || !dst)
 		return -EINVAL;
@@ -319,7 +429,16 @@ int bonsai_clone(const struct bonsai_tree *src, struct bonsai_tree *dst, gfp_t g
 	if (!src->node_count || !src->root_idx)
 		return 0;
 
-	/* 0. Copy node slabs */
+	if (src->num_node_slabs > 2) {
+		dst->node_slabs = kmalloc_array(src->num_node_slabs, sizeof(void *), gfp);
+		if (!dst->node_slabs) {
+			dst->node_slabs = dst->inline_slabs;
+			return -ENOMEM;
+		}
+		dst->cap_node_slabs = src->num_node_slabs;
+	}
+
+	/* 0. Copy unified node and value slabs */
 	for (i = 0; i < src->num_node_slabs; i++) {
 		size_t slab_size = (i == 0)
 			? ((size_t)src->slab0_cap_nodes * BONSAI_NODE_SIZE)
@@ -334,28 +453,7 @@ int bonsai_clone(const struct bonsai_tree *src, struct bonsai_tree *dst, gfp_t g
 		dst->num_node_slabs++;
 	}
 
-	/* 1. Copy value slabs */
-	tail_ptr = &dst->val_slabs;
-	for (vslab = src->val_slabs; vslab; vslab = vslab->next) {
-		struct bonsai_val_slab *new_vslab;
-		size_t total_size = sizeof(*new_vslab) + vslab->size;
-
-		new_vslab = kmalloc(total_size, gfp);
-		if (!new_vslab) {
-			bonsai_destroy(dst);
-			return -ENOMEM;
-		}
-		new_vslab->size = vslab->size;
-		new_vslab->used = vslab->used;
-		new_vslab->next = NULL;
-		memcpy(new_vslab->data, vslab->data, vslab->used);
-
-		*tail_ptr = new_vslab;
-		tail_ptr = &new_vslab->next;
-		dst->num_val_slabs++;
-	}
-
-	/* 2. Copy metadata fields */
+	/* 1. Copy metadata fields */
 	dst->slab0_cap_nodes = src->slab0_cap_nodes;
 	dst->height = src->height;
 	dst->root_idx = src->root_idx;
@@ -363,6 +461,8 @@ int bonsai_clone(const struct bonsai_tree *src, struct bonsai_tree *dst, gfp_t g
 	dst->is_sealed = src->is_sealed;
 	dst->seal_crc = src->seal_crc;
 	dst->val_bytes_used = src->val_bytes_used;
+	dst->cur_data_slab = src->cur_data_slab;
+	dst->data_tail_off = src->data_tail_off;
 	dst->node_count = src->node_count;
 	dst->entry_count = src->entry_count;
 
@@ -380,6 +480,9 @@ void bonsai_reset(struct bonsai_tree *bt)
 	bt->node_count = 0;
 	bt->entry_count = 0;
 	bt->is_sealed = false;
+	bt->data_tail_off = 0;
+	bt->cur_data_slab = 0;
+	bt->val_bytes_used = 0;
 }
 EXPORT_SYMBOL_GPL(bonsai_reset);
 
@@ -1188,9 +1291,6 @@ int bonsai_repot_to_u16(struct bonsai_tree *bt, gfp_t gfp)
 	bonsai_init_hint(&new_bt, bt->entry_count ? bt->entry_count : 2500, gfp);
 	new_bt.is_u16 = true;
 
-	/* Preserve value slabs */
-	new_bt.val_slabs = bt->val_slabs;
-	new_bt.num_val_slabs = bt->num_val_slabs;
 	new_bt.val_bytes_used = bt->val_bytes_used;
 
 	ctx.new_bt = &new_bt;
@@ -1202,7 +1302,6 @@ int bonsai_repot_to_u16(struct bonsai_tree *bt, gfp_t gfp)
 
 	bonsai_repot_walk(bt, bt->root_idx, &ctx);
 	if (ctx.err) {
-		new_bt.val_slabs = NULL;
 		bonsai_destroy(&new_bt);
 		return ctx.err;
 	}
@@ -1212,17 +1311,31 @@ int bonsai_repot_to_u16(struct bonsai_tree *bt, gfp_t gfp)
 		kfree(bt->node_slabs[i]);
 		bt->node_slabs[i] = NULL;
 	}
+	if (bt->node_slabs != bt->inline_slabs)
+		kfree(bt->node_slabs);
 
 	/* Transfer new tree state into bt */
+	if (new_bt.node_slabs != new_bt.inline_slabs) {
+		bt->node_slabs = new_bt.node_slabs;
+		bt->cap_node_slabs = new_bt.cap_node_slabs;
+		new_bt.node_slabs = new_bt.inline_slabs;
+	} else {
+		bt->inline_slabs[0] = new_bt.inline_slabs[0];
+		bt->inline_slabs[1] = new_bt.inline_slabs[1];
+		bt->node_slabs = bt->inline_slabs;
+		bt->cap_node_slabs = 2;
+		new_bt.inline_slabs[0] = NULL;
+		new_bt.inline_slabs[1] = NULL;
+	}
 	bt->num_node_slabs = new_bt.num_node_slabs;
-	for (i = 0; i < BONSAI_MAX_NODE_SLABS; i++)
-		bt->node_slabs[i] = new_bt.node_slabs[i];
 	bt->slab0_cap_nodes = new_bt.slab0_cap_nodes;
 	bt->height = new_bt.height;
 	bt->root_idx = new_bt.root_idx;
 	bt->is_u16 = true;
 	bt->node_count = new_bt.node_count;
 	bt->entry_count = new_bt.entry_count;
+	bt->cur_data_slab = new_bt.cur_data_slab;
+	bt->data_tail_off = new_bt.data_tail_off;
 
 	return 0;
 }
