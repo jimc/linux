@@ -375,6 +375,11 @@ static int test_bonsai_tagged_multilevel(void)
 
 	bonsai_seal(bt);
 
+	if (!bonsai_verify_crc(bt)) {
+		pr_err("tagged scale test: bonsai_verify_crc() failed\n");
+		errs++;
+	}
+
 	/* Verify tree height >= 3 (deep multi-level tree at scale) */
 	if (bt->height < 3) {
 		pr_err("tagged scale test: expected height >= 3, got %u\n", bt->height);
@@ -472,6 +477,11 @@ static int test_bonsai_maple_stress_equivalence(unsigned int num_intervals)
 	}
 
 	bonsai_seal(bt);
+
+	if (!bonsai_verify_crc(bt)) {
+		pr_err("maple stress test: bonsai_verify_crc() failed\n");
+		mismatches++;
+	}
 
 	/* 0. Exhaustive Boundary Cross-Validation */
 	for (i = 0; i < num_intervals; i++) {
@@ -614,9 +624,41 @@ static int test_bonsai_clone(void)
 	}
 	bonsai_seal(orig);
 
+	if (!bonsai_verify_crc(orig)) {
+		pr_err("bonsai clone test: bonsai_verify_crc(orig) failed\n");
+		errs++;
+	}
+
 	if (bonsai_clone(orig, clone, GFP_KERNEL)) {
 		pr_err("bonsai clone test: bonsai_clone() returned error\n");
 		errs++;
+	}
+
+	if (!bonsai_verify_crc(clone)) {
+		pr_err("bonsai clone test: bonsai_verify_crc(clone) failed\n");
+		errs++;
+	}
+
+	if (orig->seal_crc != clone->seal_crc || !orig->seal_crc) {
+		pr_err("bonsai clone test: seal_crc mismatch (orig=0x%08x clone=0x%08x)\n",
+		       orig->seal_crc, clone->seal_crc);
+		errs++;
+	}
+
+	/* Negative corruption check */
+	if (clone->num_node_slabs && clone->node_slabs[0]) {
+		u8 *byte = (u8 *)clone->node_slabs[0] + 16;
+
+		*byte ^= 0xff;
+		if (bonsai_verify_crc(clone)) {
+			pr_err("bonsai clone test: corruption undetected by bonsai_verify_crc()\n");
+			errs++;
+		}
+		*byte ^= 0xff;
+		if (!bonsai_verify_crc(clone)) {
+			pr_err("bonsai clone test: restore failed bonsai_verify_crc()\n");
+			errs++;
+		}
 	}
 
 	if (clone->node_count != orig->node_count || clone->height != orig->height) {
@@ -680,6 +722,11 @@ static int test_bonsai_maple_bridge(void)
 	}
 	bonsai_seal(bt1);
 
+	if (!bonsai_verify_crc(bt1)) {
+		pr_err("maple bridge test: bonsai_verify_crc(bt1) failed\n");
+		errs++;
+	}
+
 	if (bonsai_to_maple(bt1, &mt, GFP_KERNEL)) {
 		pr_err("maple bridge test: bonsai_to_maple failed\n");
 		errs++;
@@ -687,6 +734,11 @@ static int test_bonsai_maple_bridge(void)
 
 	if (maple_to_bonsai(&mt, bt2, GFP_KERNEL)) {
 		pr_err("maple bridge test: maple_to_bonsai failed\n");
+		errs++;
+	}
+
+	if (!bonsai_verify_crc(bt2)) {
+		pr_err("maple bridge test: bonsai_verify_crc(bt2) failed\n");
 		errs++;
 	}
 
@@ -755,9 +807,21 @@ static int test_bonsai_live_dyndbg(void)
 	pr_info("live dyndbg sites test: testing against %zu descriptors (tree nodes=%u, height=%u)\n",
 		num_descs, bt_live.node_count, bt_live.height);
 
+	if (!bonsai_verify_crc(&bt_live)) {
+		pr_err("live dyndbg sites test: bt_live bonsai_verify_crc failed (crc=0x%08x)\n",
+		       bt_live.seal_crc);
+		errs++;
+	}
+
 	ret = maple_to_bonsai(&mt_live, &bt_repot, GFP_KERNEL);
 	if (ret) {
 		pr_err("live dyndbg sites test: maple_to_bonsai failed (%d)\n", ret);
+		errs++;
+	}
+
+	if (!bonsai_verify_crc(&bt_repot)) {
+		pr_err("live dyndbg sites test: bt_repot bonsai_verify_crc failed (crc=0x%08x)\n",
+		       bt_repot.seal_crc);
 		errs++;
 	}
 
@@ -834,6 +898,11 @@ static int test_bonsai_live_extable(void)
 	if (ret || !bt || !bt->root_idx || !start || !count) {
 		pr_err("live extable test: tree not exported or empty (ret=%d)\n", ret);
 		return ret ? ret : -ENODATA;
+	}
+
+	if (!bonsai_verify_crc(bt)) {
+		pr_err("live extable test: bonsai_verify_crc failed (crc=0x%08x)\n", bt->seal_crc);
+		errs++;
 	}
 
 	for (i = 0; i < count; i++) {
@@ -1026,6 +1095,11 @@ static int test_bonsai_live_jump_label(void)
 		return ret ? ret : -ENODATA;
 	}
 
+	if (!bonsai_verify_crc(bt)) {
+		pr_err("live jump_label test: bonsai_verify_crc failed (crc=0x%08x)\n", bt->seal_crc);
+		errs++;
+	}
+
 	for (i = 0; i < count; i++) {
 		struct jump_entry *e = &start[i];
 		unsigned long code = jump_entry_code(e);
@@ -1103,6 +1177,12 @@ static int test_bonsai_live_jump_label(void)
 			pr_err("live jump_label module test: THIS_MODULE tree empty\n");
 			errs++;
 		} else {
+			if (!bonsai_verify_crc(mbt)) {
+				pr_err("live module jump_label test: bonsai_verify_crc failed (crc=0x%08x)\n",
+				       mbt->seal_crc);
+				errs++;
+			}
+
 			for (i = 0; i < mcount; i++) {
 				unsigned long code = jump_entry_code(&me[i]);
 				struct jump_entry *found = bonsai_lookup(mbt, code);
@@ -1399,6 +1479,11 @@ static int test_bonsai_live_tracepoint(void)
 	if (ret || !bt || !bt->root_idx || !start || !count) {
 		pr_err("live tracepoint test: tree not exported or empty (ret=%d)\n", ret);
 		return ret ? ret : -ENODATA;
+	}
+
+	if (!bonsai_verify_crc(bt)) {
+		pr_err("live tracepoint test: bonsai_verify_crc failed (crc=0x%08x)\n", bt->seal_crc);
+		errs++;
 	}
 
 	/* 0. Forward validation: each registered tracepoint resolves by name */

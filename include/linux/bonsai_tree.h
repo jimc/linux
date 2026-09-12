@@ -43,6 +43,7 @@
 
 #include <linux/kernel.h>
 #include <linux/types.h>
+#include <linux/crc32.h>
 
 #define BONSAI_NODE_SIZE	256
 #define BONSAI_BRANCH_SLOTS_8	28	/* 27 pivots + 28 u8 child indices (u8 seedling) */
@@ -167,12 +168,13 @@ struct bonsai_tree {
 	u16 root_idx;                           /* 1-based root index */
 	bool is_u16;                            /* False=u8, True=u16 */
 	bool is_sealed;                         /* True=frozen/read-only */
+	u32 seal_crc;                           /* CRC-32 checksum of sealed slabs */
 	u32 val_bytes_used;                     /* Total bytes in value slabs */
 	unsigned int node_count;                /* Total active nodes */
 	unsigned long entry_count;              /* Total range entries */
 };
 
-#define BONSAI_TREE_INIT { { NULL }, NULL, 0, 0, 0, 0, 0, false, false, 0, 0, 0 }
+#define BONSAI_TREE_INIT { { NULL }, NULL, 0, 0, 0, 0, 0, false, false, 0, 0, 0, 0 }
 
 /* Core Lifecycle API */
 void bonsai_init(struct bonsai_tree *bt);
@@ -180,6 +182,8 @@ void bonsai_init_hint(struct bonsai_tree *bt, unsigned int item_count_hint, gfp_
 void bonsai_destroy(struct bonsai_tree *bt);
 void bonsai_reset(struct bonsai_tree *bt);
 void bonsai_seal(struct bonsai_tree *bt);
+u32 bonsai_calc_crc(const struct bonsai_tree *bt);
+bool bonsai_verify_crc(const struct bonsai_tree *bt);
 int bonsai_clone(const struct bonsai_tree *src, struct bonsai_tree *dst, gfp_t gfp);
 void *bonsai_alloc_val_space(struct bonsai_tree *bt, size_t len, gfp_t gfp);
 const char *bonsai_copy_string_pool(struct bonsai_tree *bt, const char *src, size_t len, gfp_t gfp);

@@ -261,8 +261,50 @@ void bonsai_seal(struct bonsai_tree *bt)
 			bt->slab0_cap_nodes = bt->node_count;
 		}
 	}
+
+	bt->seal_crc = bonsai_calc_crc(bt);
 }
 EXPORT_SYMBOL_GPL(bonsai_seal);
+
+u32 bonsai_calc_crc(const struct bonsai_tree *bt)
+{
+	u32 crc = ~0U;
+	unsigned int s;
+	struct bonsai_val_slab *vs;
+
+	if (!bt || !bt->root_idx || !bt->node_count)
+		return 0;
+
+	/* 0. CRC over all active node slabs */
+	for (s = 0; s < bt->num_node_slabs; s++) {
+		if (!bt->node_slabs[s])
+			continue;
+
+		size_t slab_size = (s == 0)
+			? ((size_t)bt->slab0_cap_nodes * BONSAI_NODE_SIZE)
+			: BONSAI_SLAB_SIZE;
+
+		crc = crc32_le(crc, (const unsigned char *)bt->node_slabs[s], slab_size);
+	}
+
+	/* 1. CRC over value/string slabs */
+	for (vs = bt->val_slabs; vs; vs = vs->next) {
+		if (vs->used)
+			crc = crc32_le(crc, (const unsigned char *)vs->data, vs->used);
+	}
+
+	return crc ^ ~0U;
+}
+EXPORT_SYMBOL_GPL(bonsai_calc_crc);
+
+bool bonsai_verify_crc(const struct bonsai_tree *bt)
+{
+	if (!bt || !bt->is_sealed || !bt->root_idx)
+		return false;
+
+	return bonsai_calc_crc(bt) == bt->seal_crc;
+}
+EXPORT_SYMBOL_GPL(bonsai_verify_crc);
 
 int bonsai_clone(const struct bonsai_tree *src, struct bonsai_tree *dst, gfp_t gfp)
 {
@@ -319,6 +361,7 @@ int bonsai_clone(const struct bonsai_tree *src, struct bonsai_tree *dst, gfp_t g
 	dst->root_idx = src->root_idx;
 	dst->is_u16 = src->is_u16;
 	dst->is_sealed = src->is_sealed;
+	dst->seal_crc = src->seal_crc;
 	dst->val_bytes_used = src->val_bytes_used;
 	dst->node_count = src->node_count;
 	dst->entry_count = src->entry_count;
