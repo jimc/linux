@@ -18,6 +18,7 @@
 #include <linux/moduleparam.h>
 #include <linux/kallsyms.h>
 #include <linux/types.h>
+#include <linux/maple_tree.h>
 #include <linux/mutex.h>
 #include <linux/percpu.h>
 #include <linux/proc_fs.h>
@@ -39,11 +40,15 @@
 #include <linux/sched.h>
 #include <linux/device.h>
 #include <linux/netdevice.h>
+#include <linux/zstd.h>
+#include <linux/vmalloc.h>
 
 #include <rdma/ib_verbs.h>
 
 extern struct _ddebug __start___dyndbg_descs[];
 extern struct _ddebug __stop___dyndbg_descs[];
+extern const struct _ddebug_site __start___dyndbg_sites[];
+extern const struct _ddebug_site __stop___dyndbg_sites[];
 extern struct ddebug_class_map __start___dyndbg_class_maps[];
 extern struct ddebug_class_map __stop___dyndbg_class_maps[];
 extern struct ddebug_class_user __start___dyndbg_class_users[];
@@ -52,6 +57,8 @@ extern struct ddebug_class_user __stop___dyndbg_class_users[];
 struct ddebug_table {
 	struct list_head link;
 	struct _ddebug_info info;
+	void *compressed_sites;
+	unsigned long compressed_len;
 };
 
 struct ddebug_query {
@@ -73,7 +80,9 @@ struct flag_settings {
 	unsigned int mask;
 };
 
+
 static DEFINE_PER_CPU(unsigned long, ddebug_call_count);
+
 void ddebug_increment_call_count(void)
 {
 	this_cpu_inc(ddebug_call_count);
@@ -98,6 +107,37 @@ static int verbose;
 module_param(verbose, int, 0644);
 MODULE_PARM_DESC(verbose, " dynamic_debug/control processing "
 		 "( 0 = off (default), 1 = module add/rm, 2 = >control summary, 3 = parsing, 4 = per-site changes)");
+
+/*
+ * during (mod)_init, fill these from __dyndbg_sites data.  They
+ * deduplicate the column values, and remember their (nested,
+ * non-overlapping) ranges intrinsically.  At runtime, they provide
+ * values for use in `cat control` & `echo $cmd >control`
+ */
+static DEFINE_MTREE(dd_site_map);
+
+#define DD_KEY_TAG_SHIFT	60
+#define DD_KEY_TAG_MASK		(0xFULL << DD_KEY_TAG_SHIFT)
+#define DD_TAG_MOD		(1ULL << DD_KEY_TAG_SHIFT)
+#define DD_TAG_FILE		(2ULL << DD_KEY_TAG_SHIFT)
+#define DD_TAG_FUNC		(3ULL << DD_KEY_TAG_SHIFT)
+#define DD_KEY_ADDR_MASK	(~DD_KEY_TAG_MASK)
+
+static inline unsigned long ddebug_site_tag_key(unsigned long addr, unsigned long tag)
+{
+	return tag | (addr & DD_KEY_ADDR_MASK);
+}
+
+/* cache of composed prefixes for enabled and invoked pr_debugs */
+static DEFINE_MTREE(pr_prefixes);
+static DEFINE_SPINLOCK(pr_prefixes_lock);
+static unsigned int pr_prefixes_count;
+
+static unsigned long ddebug_prefix_key(const struct _ddebug *desc);
+static void ddebug_cache_prefix(const struct _ddebug *dp, unsigned int flags);
+static void ddebug_drop_cached_prefix(const struct _ddebug *dp);
+static int ddebug_reconstruct_site_map(void);
+#define prefix_flags(flags)  (flags & _DPRINTK_FLAGS_INCL_LOOKUP)
 
 /* Return the path relative to source root */
 static inline const char *trim_prefix(const char *path)
@@ -150,6 +190,7 @@ do {								\
 #define v2pr_info(fmt, ...)	vnpr_info(2, fmt, ##__VA_ARGS__)
 #define v3pr_info(fmt, ...)	vnpr_info(3, fmt, ##__VA_ARGS__)
 #define v4pr_info(fmt, ...)	vnpr_info(4, fmt, ##__VA_ARGS__)
+#define v5pr_info(fmt, ...)	vnpr_info(5, fmt, ##__VA_ARGS__)
 
 static void v3pr_info_dq(const struct ddebug_query *query, const char *msg)
 {
@@ -262,33 +303,67 @@ static inline bool ddebug_class_has_param(const struct ddebug_class_map *map)
 /* re-framed as a policy choice */
 #define ddebug_class_wants_protection(map) (ddebug_class_has_param(map))
 
+#define DEFINE_DYNDBG_SITE_ACCESSOR(column, tag)		\
+static const char *desc_##column(struct _ddebug const *dp)	\
+{								\
+	unsigned long key = ddebug_site_tag_key((unsigned long)dp, tag); \
+	void *ret;						\
+								\
+	rcu_read_lock();					\
+	ret = mtree_load(&dd_site_map, key);			\
+	rcu_read_unlock();					\
+	return (const char *)ret ?: "unknown";			\
+}
+
+DEFINE_DYNDBG_SITE_ACCESSOR(function, DD_TAG_FUNC)
+DEFINE_DYNDBG_SITE_ACCESSOR(filename, DD_TAG_FILE)
+DEFINE_DYNDBG_SITE_ACCESSOR(modname, DD_TAG_MOD)
+
+static void ddebug_resolve_site(struct maple_tree *mt, const struct _ddebug *dp,
+				const char **mod, const char **file, const char **func)
+{
+	unsigned long addr = (unsigned long)dp;
+
+	if (mod)
+		*mod = mtree_load(mt, ddebug_site_tag_key(addr, DD_TAG_MOD)) ?: "unknown";
+	if (file)
+		*file = mtree_load(mt, ddebug_site_tag_key(addr, DD_TAG_FILE)) ?: "unknown";
+	if (func)
+		*func = mtree_load(mt, ddebug_site_tag_key(addr, DD_TAG_FUNC)) ?: "unknown";
+}
 static bool ddebug_match_desc(const struct ddebug_query *query,
 			      struct _ddebug *dp,
 			      struct _ddebug_info *di,
 			      int selected_class)
 {
 	struct ddebug_class_map *site_map;
+	const char *dp_filename = NULL, *dp_function = NULL;
+
+	/* get site vals needed to match this query */
+	ddebug_resolve_site(&dd_site_map, dp, NULL,
+			    query->filename ? &dp_filename : NULL,
+			    query->function ? &dp_function : NULL);
 
 	if (!dp->format) {
 		pr_err_ratelimited("ddebug: NULL format string at %s:%s:%u\n",
-				   dp->filename ? dp->filename : "?",
-				   dp->function ? dp->function : "?",
+				   desc_filename(dp) ? desc_filename(dp) : "?",
+				   desc_function(dp) ? desc_function(dp) : "?",
 				   dp->lineno);
 		return false;
 	}
 
 	/* match against the source filename */
 	if (query->filename &&
-	    !match_wildcard(query->filename, dp->filename) &&
+	    !match_wildcard(query->filename, dp_filename) &&
 	    !match_wildcard(query->filename,
-			    kbasename(dp->filename)) &&
+			    kbasename(dp_filename)) &&
 	    !match_wildcard(query->filename,
-			    trim_prefix(dp->filename)))
+			    trim_prefix(dp_filename)))
 		return false;
 
 	/* match against the function */
 	if (query->function &&
-	    !match_wildcard(query->function, dp->function))
+	    !match_wildcard(query->function, dp_function))
 		return false;
 
 	/* match against the format */
@@ -354,6 +429,11 @@ static int ddebug_change(const struct ddebug_query *query, struct flag_settings 
 
 	/* search for matching ddebugs */
 	mutex_lock(&ddebug_lock);
+
+	/* Reconstruct the global site map if it was shrunk */
+	if (ddebug_reconstruct_site_map())
+		pr_warn("Failed to reconstruct site map\n");
+
 	list_for_each_entry(dt, &ddebug_tables, link) {
 		struct _ddebug_info *di = &dt->info;
 		struct ddebug_class_map *mods_map;
@@ -382,6 +462,13 @@ static int ddebug_change(const struct ddebug_query *query, struct flag_settings 
 			newflags = (dp->flags & modifiers->mask) | modifiers->flags;
 			if (newflags == dp->flags)
 				continue;
+
+			if (prefix_flags(dp->flags) != prefix_flags(newflags)) {
+				ddebug_drop_cached_prefix(dp);
+				if (newflags & _DPRINTK_FLAGS_INCL_LOOKUP)
+					ddebug_cache_prefix(dp, newflags);
+			}
+
 #ifdef CONFIG_JUMP_LABEL
 			if (dp->flags & _DPRINTK_FLAGS_ENABLED) {
 				if (!(newflags & _DPRINTK_FLAGS_ENABLED))
@@ -391,8 +478,8 @@ static int ddebug_change(const struct ddebug_query *query, struct flag_settings 
 			}
 #endif
 			v4pr_info("changed %s:%d [%s]%s %s => %s\n",
-				  trim_prefix(dp->filename), dp->lineno,
-				  di->mod_name, dp->function,
+				  trim_prefix(desc_filename(dp)), dp->lineno,
+				  di->mod_name, desc_function(dp),
 				  ddebug_describe_flags(dp->flags, &fbuf),
 				  ddebug_describe_flags(newflags, &nbuf));
 			dp->flags = newflags;
@@ -957,9 +1044,54 @@ static int remaining(int wrote)
 	return 0;
 }
 
+static int __dynamic_emit_lookup(const struct _ddebug *desc, char *buf, int start)
+{
+	char *prefix;
+	int pos = start;
+	unsigned long key;
+
+	if (!(desc->flags & _DPRINTK_FLAGS_INCL_LOOKUP))
+		return pos;
+
+	key = ddebug_prefix_key(desc);
+
+	rcu_read_lock();
+	prefix = (char *) mtree_load(&pr_prefixes, key);
+	rcu_read_unlock();
+
+	if (likely(prefix)) {
+		pos += snprintf(buf + pos, remaining(pos), "%s", prefix);
+		v4pr_info("using cached prefix: %s\n", prefix);
+		return pos;
+	}
+
+	/*
+	 * Cache miss (should only happen under extreme memory
+	 * pressure where eager allocation failed, or during early
+	 * boot if we didn't pre-fill).  Just resolve and format on
+	 * the stack, but DO NOT allocate or write to the cache.
+	 */
+	if (desc->flags & _DPRINTK_FLAGS_INCL_MODNAME)
+		pos += snprintf(buf + pos, remaining(pos), "%s:",
+				desc_modname(desc));
+	if (desc->flags & _DPRINTK_FLAGS_INCL_FUNCNAME)
+		pos += snprintf(buf + pos, remaining(pos), "%s:",
+				desc_function(desc));
+	if (desc->flags & _DPRINTK_FLAGS_INCL_SOURCENAME)
+		pos += snprintf(buf + pos, remaining(pos), "%s:",
+				trim_prefix(desc_filename(desc)));
+	if (desc->flags & _DPRINTK_FLAGS_INCL_LINENO)
+		pos += snprintf(buf + pos, remaining(pos), "%d:",
+				desc->lineno);
+	if (remaining(pos)) {
+		buf[pos++] = ' ';
+		buf[pos] = '\0';
+	}
+	return pos;
+}
+
 static char *__dynamic_emit_prefix(const struct _ddebug *desc, char *buf)
 {
-	int pos_after_tid;
 	int pos = 0;
 
 	if (desc->flags & _DPRINTK_FLAGS_INCL_TID) {
@@ -969,21 +1101,10 @@ static char *__dynamic_emit_prefix(const struct _ddebug *desc, char *buf)
 			pos += snprintf(buf + pos, remaining(pos), "[%d] ",
 					task_pid_vnr(current));
 	}
-	pos_after_tid = pos;
-	if (desc->flags & _DPRINTK_FLAGS_INCL_MODNAME)
-		pos += snprintf(buf + pos, remaining(pos), "%s:",
-				desc->modname);
-	if (desc->flags & _DPRINTK_FLAGS_INCL_FUNCNAME)
-		pos += snprintf(buf + pos, remaining(pos), "%s:",
-				desc->function);
-	if (desc->flags & _DPRINTK_FLAGS_INCL_SOURCENAME)
-		pos += snprintf(buf + pos, remaining(pos), "%s:",
-				trim_prefix(desc->filename));
-	if (desc->flags & _DPRINTK_FLAGS_INCL_LINENO)
-		pos += snprintf(buf + pos, remaining(pos), "%d:",
-				desc->lineno);
-	if (pos - pos_after_tid)
-		pos += snprintf(buf + pos, remaining(pos), " ");
+
+	if (unlikely(desc->flags & _DPRINTK_FLAGS_INCL_LOOKUP))
+		pos += __dynamic_emit_lookup(desc, buf, pos);
+
 	if (pos >= PREFIX_SIZE)
 		buf[PREFIX_SIZE - 1] = '\0';
 
@@ -1325,19 +1446,26 @@ static int ddebug_proc_show(struct seq_file *m, void *p)
 	struct flagsbuf flags;
 	char const *class;
 
+	const char *filename = NULL, *function = NULL;
+
 	if (p == SEQ_START_TOKEN) {
 		seq_puts(m,
 			 "# filename:lineno [module]function flags format\n");
 		return 0;
 	}
 	if (p == EPILOGUE_TOKEN) {
-		seq_printf(m, "#: total call-counts: %lu\n", get_ddebug_call_count());
+		seq_printf(m, "#: cached_prefixes=%u\n", pr_prefixes_count);
+		seq_printf(m, "#: total call-counts: %lu\n",
+			   get_ddebug_call_count());
 		return 0;
 	}
 
+	ddebug_reconstruct_site_map();
+	ddebug_resolve_site(&dd_site_map, dp, NULL, &filename, &function);
+
 	seq_printf(m, "%s:%u [%s]%s =%s \"",
-		   trim_prefix(dp->filename), dp->lineno,
-		   iter->table->info.mod_name, dp->function,
+		   trim_prefix(filename), dp->lineno,
+		   iter->table->info.mod_name, function,
 		   ddebug_describe_flags(dp->flags, &flags));
 	seq_escape_str(m, dp->format, ESCAPE_SPACE, "\t\r\n\"");
 	seq_putc(m, '"');
@@ -1585,6 +1713,279 @@ static int ddebug_class_user_overlap(struct ddebug_class_user *cli,
 	return 0;
 }
 
+static void ddebug_store_tagged_range(struct maple_tree *mt, const struct _ddebug *start,
+				      const struct _ddebug *next, const char *kind,
+				      const char *name, unsigned long tag)
+{
+	unsigned long first = ddebug_site_tag_key((unsigned long)start, tag);
+	unsigned long last = ddebug_site_tag_key((unsigned long)(next - 1), tag);
+	int rc, reps = next - start;
+
+	v3pr_info("%3d debugs in %s: %s\n", reps, kind, name);
+	rc = mtree_store_range(mt, first, last, (void *)name, GFP_KERNEL);
+	if (rc)
+		pr_err("%s:%s range store failed: %d\n", kind, name, rc);
+}
+
+
+/* these are unusable after __init, when __dyndbg_sites is released */
+#define dref_modname(s)  ((s)->_modname)
+#define dref_filename(s) ((s)->_filename)
+#define dref_function(s) ((s)->_function)
+
+#define DYNDBG_SITE_GETTER(name)					\
+static inline const char *ddebug_get_##name(const struct _ddebug_site *s) \
+{									\
+	return dref_##name(s);						\
+}
+DYNDBG_SITE_GETTER(function)
+DYNDBG_SITE_GETTER(filename)
+DYNDBG_SITE_GETTER(modname)
+
+static void ddebug_log_compression_stats(int ct_sites, int mods,
+					 int files, int funcs)
+{
+	int ct_ranges = mods + files + funcs;
+	int before = ct_sites * sizeof(struct _ddebug_site);
+
+	int estimated_nodes = (ct_ranges + MAPLE_NODE_SLOTS - 1) /
+		MAPLE_NODE_SLOTS;
+	int overhead = estimated_nodes * sizeof(struct maple_node);
+	int net_savings = before - overhead;
+
+	v2pr_info("condensed %d sites into %d mods, %d files, %d funcs\n",
+		  ct_sites, mods, files, funcs);
+	vpr_info("memory: site data %d KiB, tree size ~%d KiB, saved ~%d KiB\n",
+		 before >> 10, overhead >> 10, net_savings >> 10);
+}
+
+static int ddebug_grow_tree(struct _ddebug_info *di,
+			    struct maple_tree *mt,
+			    const char *kind,
+			    const char *(*key_fn)(const struct _ddebug_site *),
+			    unsigned long tag)
+{
+	int count = 0;
+	struct _ddebug *p = di->descs.start,
+		*end = di->descs.start + di->descs.len;
+	struct _ddebug *range_start = di->descs.start;
+	const struct _ddebug_site *site_p, *site_range_start;
+
+	if (!di->descs.len)
+		return 0;
+
+	for (; p < end; ++p) {
+
+		site_p = &di->sites.start[p - di->descs.start];
+		site_range_start = &di->sites.start[range_start -
+						    di->descs.start];
+		/*
+		 * address != should be enough to find new ranges, but
+		 * for modules, the modname can be the same, even when
+		 * addys differ, and we want consolidated ranges.
+		 */
+		if (key_fn(site_range_start) != key_fn(site_p) &&
+		    !!strcmp(key_fn(site_range_start), key_fn(site_p))) {
+
+			ddebug_store_tagged_range(mt, range_start, p, kind,
+						  key_fn(site_range_start), tag);
+			count++;
+			range_start = p;
+		}
+	}
+	site_range_start = &di->sites.start[range_start -
+					    di->descs.start];
+	ddebug_store_tagged_range(mt, range_start, p, kind,
+				  key_fn(site_range_start), tag);
+	count++;
+
+	return count;
+}
+
+static void *dd_builtin_compressed_sites;
+static unsigned long dd_builtin_compressed_len;
+
+static void *ddebug_zstd_alloc(void *opaque, size_t size)
+{
+	return kvmalloc(size, GFP_KERNEL);
+}
+
+static void ddebug_zstd_free(void *opaque, void *address)
+{
+	kvfree(address);
+}
+
+static const ZSTD_customMem ddebug_zstd_mem = {
+	.customAlloc = ddebug_zstd_alloc,
+	.customFree = ddebug_zstd_free,
+	.opaque = NULL,
+};
+
+static int ddebug_compress_sites(const char *name,
+				 const struct _ddebug_site *sites,
+				 unsigned int count,
+				 void **out_buf,
+				 unsigned long *out_len)
+{
+	unsigned long src_len = count * sizeof(struct _ddebug_site);
+	unsigned long max_dst_len = ZSTD_compressBound(src_len);
+	ZSTD_CCtx *cctx;
+	void *dst;
+	size_t clen;
+
+	if (!count) {
+		*out_buf = NULL;
+		*out_len = 0;
+		return 0;
+	}
+
+	cctx = ZSTD_createCCtx_advanced(ddebug_zstd_mem);
+	if (!cctx)
+		return -ENOMEM;
+
+	dst = kvmalloc(max_dst_len, GFP_KERNEL);
+	if (!dst) {
+		ZSTD_freeCCtx(cctx);
+		return -ENOMEM;
+	}
+
+	clen = ZSTD_compressCCtx(cctx, dst, max_dst_len, sites, src_len, 3);
+	ZSTD_freeCCtx(cctx);
+
+	if (ZSTD_isError(clen)) {
+		kvfree(dst);
+		return -EINVAL;
+	}
+
+	*out_len = clen;
+	/* Reallocate to exact size to save memory */
+	*out_buf = kvmalloc(clen, GFP_KERNEL);
+	if (!*out_buf) {
+		kvfree(dst);
+		return -ENOMEM;
+	}
+	memcpy(*out_buf, dst, clen);
+	kvfree(dst);
+
+	v3pr_info("compressed %s sites: %u records, %lu bytes -> %zu bytes (%lu%% savings)\n",
+		  name, count, src_len, clen,
+		  src_len ? 100 - (clen * 100 / src_len) : 0);
+	return 0;
+}
+
+static int ddebug_decompress_sites(void *src, unsigned long src_len,
+				   struct _ddebug_site **out_sites,
+				   unsigned int count)
+{
+	unsigned long dst_len = count * sizeof(struct _ddebug_site);
+	struct _ddebug_site *dst;
+	ZSTD_DCtx *dctx;
+	size_t dlen;
+
+	if (!count || !src) {
+		*out_sites = NULL;
+		return 0;
+	}
+
+	dctx = ZSTD_createDCtx_advanced(ddebug_zstd_mem);
+	if (!dctx)
+		return -ENOMEM;
+
+	dst = kvmalloc(dst_len, GFP_KERNEL);
+	if (!dst) {
+		ZSTD_freeDCtx(dctx);
+		return -ENOMEM;
+	}
+
+	dlen = ZSTD_decompressDCtx(dctx, dst, dst_len, src, src_len);
+	ZSTD_freeDCtx(dctx);
+
+	if (ZSTD_isError(dlen)) {
+		kvfree(dst);
+		return -EINVAL;
+	}
+
+	*out_sites = dst;
+	return 0;
+}
+
+static void ddebug_condense_sites(struct _ddebug_info *di);
+
+static int ddebug_reconstruct_site_map(void)
+{
+	struct ddebug_table *dt;
+	struct _ddebug_info di;
+	struct _ddebug_site *decompressed_sites = NULL;
+	int ret;
+
+	if (!mtree_empty(&dd_site_map))
+		return 0;
+
+	/* 1. Reconstruct built-in site map */
+	if (dd_builtin_compressed_sites) {
+		unsigned int count = __stop___dyndbg_descs - __start___dyndbg_descs;
+
+		ret = ddebug_decompress_sites(dd_builtin_compressed_sites,
+					      dd_builtin_compressed_len,
+					      &decompressed_sites, count);
+		if (ret)
+			return ret;
+
+		di.descs.start = __start___dyndbg_descs;
+		di.descs.len = count;
+		di.sites.start = decompressed_sites;
+		di.sites.len = count;
+
+		ddebug_condense_sites(&di);
+		kvfree(decompressed_sites);
+	}
+
+	/* 2. Reconstruct loadable module site maps */
+	list_for_each_entry(dt, &ddebug_tables, link) {
+		if (dt->info.descs.start >= __start___dyndbg_descs &&
+		    dt->info.descs.start < __stop___dyndbg_descs)
+			continue;
+
+		if (dt->compressed_sites) {
+			ret = ddebug_decompress_sites(dt->compressed_sites,
+						      dt->compressed_len,
+						      &decompressed_sites,
+						      dt->info.descs.len);
+			if (ret)
+				continue;
+
+			di = dt->info;
+			di.sites.start = decompressed_sites;
+			di.sites.len = dt->info.descs.len;
+
+			ddebug_condense_sites(&di);
+			kvfree(decompressed_sites);
+		}
+	}
+
+	return 0;
+}
+static void ddebug_condense_sites(struct _ddebug_info *di)
+{
+	int funcs = 0, files = 0, mods = 0;
+
+	if (!di->sites.len)
+		return;
+
+	if (WARN_ON(di->descs.len != di->sites.len))
+		return;
+
+	funcs = ddebug_grow_tree(di, &dd_site_map,
+				 "func", ddebug_get_function, DD_TAG_FUNC);
+	files = ddebug_grow_tree(di, &dd_site_map,
+				 "file", ddebug_get_filename, DD_TAG_FILE);
+	mods = ddebug_grow_tree(di, &dd_site_map,
+				"mod", ddebug_get_modname, DD_TAG_MOD);
+
+	ddebug_log_compression_stats(di->descs.len, mods, files, funcs);
+	di->sites.len = 0;
+}
+
 /*
  * Allocate a new ddebug_table for the given module
  * and add it to the global list.
@@ -1624,6 +2025,16 @@ static int ddebug_add_module(struct _ddebug_info *di)
 	 * the module's presence.
 	 */
 	dt->info = *di;
+
+	if (dt->info.sites.len) {
+		unsigned int count = dt->info.sites.len;
+
+		ddebug_condense_sites(&dt->info);
+
+		/* Compress the sites data so we can shrink the tree later */
+		ddebug_compress_sites(dt->info.mod_name, dt->info.sites.start, count,
+				      &dt->compressed_sites, &dt->compressed_len);
+	}
 	dd_set_module_subrange(i, cm, &dt->info, maps);
 	dd_set_module_subrange(i, cli, &dt->info, users);
 
@@ -1731,7 +2142,32 @@ int ddebug_dyndbg_module_param_cb(char *param, char *val, const char *module)
 static void ddebug_table_free(struct ddebug_table *dt)
 {
 	list_del_init(&dt->link);
+	kvfree(dt->compressed_sites);
 	kfree(dt);
+}
+
+/*
+ * clear the 3 maple trees containing __dyndbg_sites info of their
+ * contents for a module being rmmod'd.
+ */
+static void ddebug_module_sites_clear(const struct _ddebug_info *di)
+{
+	unsigned long start = (unsigned long) di->descs.start;
+	unsigned long end = (unsigned long) &di->descs.start[di->descs.len - 1];
+	unsigned long tags[] = { DD_TAG_MOD, DD_TAG_FILE, DD_TAG_FUNC };
+	MA_STATE(mas, &dd_site_map, 0, 0);
+	int i;
+
+	v2pr_info("clearing %3d debugs of removed module %s\n",
+		  di->descs.len, di->mod_name);
+
+	mas_lock(&mas);
+	for (i = 0; i < ARRAY_SIZE(tags); i++) {
+		mas_set_range(&mas, ddebug_site_tag_key(start, tags[i]),
+				    ddebug_site_tag_key(end, tags[i]));
+		mas_erase(&mas);
+	}
+	mas_unlock(&mas);
 }
 
 /*
@@ -1745,7 +2181,18 @@ static int ddebug_remove_module(const char *mod_name)
 
 	mutex_lock(&ddebug_lock);
 	list_for_each_entry_safe(dt, nextdt, &ddebug_tables, link) {
+		/*
+		 * NB: with multiple "main" builtins, strcmp would be
+		 * incorrect.  Linker gives us this one.
+		 */
 		if (dt->info.mod_name == mod_name) {
+			int i;
+			struct _ddebug *dp;
+
+			for_subvec(i, dp, &dt->info, descs)
+				ddebug_drop_cached_prefix(dp);
+
+			ddebug_module_sites_clear(&dt->info);
 			ddebug_table_free(dt);
 			ret = 0;
 			break;
@@ -1785,15 +2232,157 @@ static struct notifier_block ddebug_module_nb = {
 
 #endif /* CONFIG_MODULES */
 
+/*
+ * dynamic prefix cache keys and descriptor ranges.
+ *
+ * ddebug_prefix_key() constructs the maple tree key by combining
+ * prefix flags with the descriptor address, creating separate
+ * key-spaces for different flag combinations.
+ *
+ * ddebug_prefix_range() determines the address range of descriptors
+ * that can share a dynamic prefix based on these flags.
+ */
+#define DDEBUG_PREFIX_KEY_FLAGS_SHIFT (BITS_PER_LONG - 4)
+
+static inline unsigned long ddebug_pack_key(unsigned long addr, uint8_t flags)
+{
+	/*
+	 * Prefix flags are at bits 1-4. Pack them into bits 0-3 then shift
+	 * to the top of the key to partition the key-space by flag-set.
+	 * Shift the address down 4 bits; since descs are 16-byte aligned,
+	 * they remain unique.
+	 */
+	return ((unsigned long)(flags >> 1) & 0xF) << DDEBUG_PREFIX_KEY_FLAGS_SHIFT |
+		(addr >> 4);
+}
+
+static unsigned long ddebug_prefix_key(const struct _ddebug *desc)
+{
+	return ddebug_pack_key((unsigned long)desc, prefix_flags(desc->flags));
+}
+
+static void ddebug_cache_prefix(const struct _ddebug *dp, unsigned int flags)
+{
+	const char *mod = NULL, *file = NULL, *func = NULL;
+	char buf[PREFIX_SIZE];
+	char *prefix;
+	unsigned long key;
+	int pos = 0;
+	unsigned long lock_flags;
+
+	if (!(flags & _DPRINTK_FLAGS_INCL_LOOKUP))
+		return;
+
+	ddebug_resolve_site(&dd_site_map, dp,
+			    (flags & _DPRINTK_FLAGS_INCL_MODNAME) ? &mod : NULL,
+			    (flags & _DPRINTK_FLAGS_INCL_SOURCENAME) ? &file : NULL,
+			    (flags & _DPRINTK_FLAGS_INCL_FUNCNAME) ? &func : NULL);
+
+	if (mod)
+		pos += snprintf(buf + pos, remaining(pos), "%s:", mod);
+	if (func)
+		pos += snprintf(buf + pos, remaining(pos), "%s:", func);
+	if (file)
+		pos += snprintf(buf + pos, remaining(pos), "%s:", trim_prefix(file));
+	if (flags & _DPRINTK_FLAGS_INCL_LINENO)
+		pos += snprintf(buf + pos, remaining(pos), "%d:", dp->lineno);
+	if (remaining(pos)) {
+		buf[pos++] = ' ';
+		buf[pos] = '\0';
+	}
+
+	prefix = kstrdup(buf, GFP_KERNEL);
+	if (!prefix)
+		return;
+
+	key = ddebug_pack_key((unsigned long)dp, prefix_flags(flags));
+
+	spin_lock_irqsave(&pr_prefixes_lock, lock_flags);
+	if (mtree_store(&pr_prefixes, key, prefix, GFP_ATOMIC) == 0) {
+		pr_prefixes_count++;
+		v3pr_info("cached prefix: %s\n", prefix);
+	} else {
+		kfree(prefix);
+	}
+	spin_unlock_irqrestore(&pr_prefixes_lock, lock_flags);
+}
+
+static void ddebug_drop_cached_prefix(const struct _ddebug *dp)
+{
+	char *prefix;
+	unsigned long key = ddebug_prefix_key(dp);
+	unsigned long lock_flags;
+
+	spin_lock_irqsave(&pr_prefixes_lock, lock_flags);
+	prefix = mtree_erase(&pr_prefixes, key);
+	if (prefix)
+		pr_prefixes_count--;
+	spin_unlock_irqrestore(&pr_prefixes_lock, lock_flags);
+	if (prefix) {
+		v3pr_info("drop cached prefix: %s\n", prefix);
+		kfree(prefix);
+	}
+}
+
+#include <linux/shrinker.h>
+
+static unsigned long ddebug_shrinker_count(struct shrinker *shrinker,
+					   struct shrink_control *sc)
+{
+	unsigned long count = 0;
+
+	mutex_lock(&ddebug_lock);
+	if (!mtree_empty(&dd_site_map))
+		count += 1000; /* Arbitrary high cost for site tree */
+
+	if (!mtree_empty(&pr_prefixes))
+		count += pr_prefixes_count;
+	mutex_unlock(&ddebug_lock);
+
+	return count ? count : SHRINK_EMPTY;
+}
+
+static unsigned long ddebug_shrinker_scan(struct shrinker *shrinker,
+					  struct shrink_control *sc)
+{
+	unsigned long freed = 0;
+
+	mutex_lock(&ddebug_lock);
+
+	/* 1. Free global site map */
+	if (!mtree_empty(&dd_site_map)) {
+		__mt_destroy(&dd_site_map);
+		freed += 1000;
+	}
+
+	/* 2. Free prefix cache */
+	if (!mtree_empty(&pr_prefixes)) {
+		__mt_destroy(&pr_prefixes);
+		pr_prefixes_count = 0;
+		freed += 1000;
+	}
+
+	mutex_unlock(&ddebug_lock);
+
+	return freed ? freed : SHRINK_STOP;
+}
 static __initdata int ddebug_init_success;
 
 static int __init dynamic_debug_init_control(void)
 {
 	struct proc_dir_entry *procfs_dir;
 	struct dentry *debugfs_dir;
+	struct shrinker *shrinker;
 
 	if (!ddebug_init_success)
 		return -ENODEV;
+
+	shrinker = shrinker_alloc(0, "dynamic_debug");
+	if (shrinker) {
+		shrinker->count_objects = ddebug_shrinker_count;
+		shrinker->scan_objects = ddebug_shrinker_scan;
+		shrinker_register(shrinker);
+	}
 
 	/* Create the control file in debugfs if it is enabled */
 	if (debugfs_initialized()) {
@@ -1812,16 +2401,16 @@ static int __init dynamic_debug_init_control(void)
 
 static int __init dynamic_debug_init(void)
 {
-	struct _ddebug *iter, *iter_mod_start;
-	int ret, i, mod_sites, mod_ct;
-	const char *modname;
+	int i = 0, ret = 0, mod_ct = 0;
 	char *cmdline;
 
 	struct _ddebug_info di = {
 		.descs.start = __start___dyndbg_descs,
+		.sites.start = __start___dyndbg_sites,
 		.maps.start  = __start___dyndbg_class_maps,
 		.users.start = __start___dyndbg_class_users,
 		.descs.len = __stop___dyndbg_descs - __start___dyndbg_descs,
+		.sites.len = __stop___dyndbg_sites - __start___dyndbg_sites,
 		.maps.len  = __stop___dyndbg_class_maps - __start___dyndbg_class_maps,
 		.users.len = __stop___dyndbg_class_users - __start___dyndbg_class_users,
 	};
@@ -1843,41 +2432,60 @@ static int __init dynamic_debug_init(void)
 		ddebug_init_success = 1;
 		return 0;
 	}
+	/*
+	 * Walk the builtin sites and add each module's subrange.
+	 */
+	if (di.sites.len) {
+		unsigned int count = di.sites.len;
+		struct _ddebug *range_start = di.descs.start;
+		const char *cur_mod = di.sites.start[0]._modname;
 
-	iter = iter_mod_start = __start___dyndbg_descs;
-	modname = iter->modname;
-	i = mod_sites = mod_ct = 0;
+		ddebug_condense_sites(&di);
+		ddebug_compress_sites("builtin", di.sites.start, count,
+				      &dd_builtin_compressed_sites, &dd_builtin_compressed_len);
 
-	for (; iter < __stop___dyndbg_descs; iter++, i++, mod_sites++) {
-		if (strcmp(modname, iter->modname)) {
-			di.descs.len = mod_sites;
-			di.descs.start = iter_mod_start;
-			di.mod_name = modname;
-			ret = ddebug_add_module(&di);
+		for (i = 0; i < count; i++) {
+			const char *p_mod = di.sites.start[i]._modname;
+
+			if (p_mod != cur_mod && strcmp(p_mod, cur_mod) != 0) {
+				struct _ddebug_info mod_di = di;
+
+				mod_di.mod_name = cur_mod;
+				mod_di.descs.start = range_start;
+				mod_di.descs.len = &di.descs.start[i] - range_start;
+				mod_di.sites.len = 0;
+				ret = ddebug_add_module(&mod_di);
+				if (ret)
+					pr_warn("failed to add built-in module %s: %d\n",
+						cur_mod, ret);
+				else
+					mod_ct++;
+				range_start = &di.descs.start[i];
+				cur_mod = p_mod;
+			}
+		}
+		if (range_start < di.descs.start + count) {
+			struct _ddebug_info mod_di = di;
+
+			mod_di.mod_name = cur_mod;
+			mod_di.descs.start = range_start;
+			mod_di.descs.len = (di.descs.start + count) - range_start;
+			mod_di.sites.len = 0;
+			ret = ddebug_add_module(&mod_di);
 			if (ret)
-				pr_warn("failed to add built-in module %s: %d\n", modname, ret);
+				pr_warn("failed to add built-in module %s: %d\n",
+					cur_mod, ret);
 			else
 				mod_ct++;
-
-			iter_mod_start = iter;
-			modname = iter->modname;
-			mod_sites = 0;
 		}
+		i = count;
 	}
 
-	di.descs.len = mod_sites;
-	di.descs.start = iter_mod_start;
-	di.mod_name = modname;
-	ret = ddebug_add_module(&di);
-	if (ret)
-		pr_warn("failed to add built-in module %s: %d\n", modname, ret);
-	else
-		mod_ct++;
-
 	ddebug_init_success = 1;
-	vpr_info("%d prdebugs in %d modules, %d KiB in ddebug tables, %d kiB in __dyndbg_descs section\n",
+	vpr_info("%d prdebugs in %d modules, %d KiB in ddebug tables, %d+%d kiB in __dyndbg:_descs+_sites sections\n",
 		 i, mod_ct, (int)((mod_ct * sizeof(struct ddebug_table)) >> 10),
-		 (int)((i * sizeof(struct _ddebug)) >> 10));
+		 (int)((i * sizeof(struct _ddebug)) >> 10),
+		 (int)((i * sizeof(struct _ddebug_site)) >> 10));
 
 	if (di.maps.len)
 		v2pr_info("  %d builtin ddebug class-maps\n", di.maps.len);
